@@ -1,12 +1,12 @@
-AV中文字幕批量查找（SubtitleFinder）v1.1.1 使用说明
+AV中文字幕批量查找（SubtitleFinder）v1.1.2 使用说明
 ============================================================
 
 一、下载与启动
 --------------
-1. 推荐使用 GitHub Release 中的 SubtitleFinder.exe（v1.1.1，Windows x64 免安装单文件版）。
+1. 推荐使用 GitHub Release 中的 SubtitleFinder.exe（v1.1.2，Windows x64 免安装单文件版）。
    目标电脑不需要安装 Python，也不需要安装第三方运行库。
    项目地址：https://github.com/Waiting95/AV-Chinese-Subtitle-Finder
-   下载地址：https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/download/v1.1.1/SubtitleFinder.exe
+   下载地址：https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/download/v1.1.2/SubtitleFinder.exe
 2. 双击 SubtitleFinder.exe 即可打开中文图形界面。单文件版首次启动需要解压到临时目录，可能等待几秒。
 3. 也可以从源码运行（只需要 Python 3 和 Tkinter，不需要第三方库）：双击“启动字幕查找.bat”。
 
@@ -108,7 +108,13 @@ JUR-040-CH.mp4                      → JUR-040.mp4（不识别为 C）
    没有这种来源时显示“未搜索到中文字幕”，不会下载其他来源的机器翻译。
 3. 搜索只向网站发送识别出的番号，不发送广告前缀或文件夹路径。例如 JUR-928-U-LTX.mp4 只查询 JUR-928。
 4. 下载会先校验 SRT 时间码，再写入同目录临时文件，成功后才生成最终 .srt。已有字幕绝不会被覆盖。
+   如果视频在 115/CloudDrive2 等网盘挂载盘上，虚拟文件系统偶尔会瞬时返回
+   “[Errno 9] Bad file descriptor”。v1.1.2 对这类保存错误会自动重试最多 3 次，且不再因
+   fsync 或临时文件清理的瞬时异常而误报失败。若仍失败，状态会显示“写入字幕文件失败
+   （已尝试 3 次）”；此时没有生成半成品 .srt，稍后再点一次下载即可。
 5. “查询失败，可重试”表示网络或请求出错，可以再次点击“批量搜索”。部分候选查询失败时，其余候选仍可下载。
+   “下载失败：原因”表示候选已找到，但下载请求或本地保存失败，原因写在冒号后；其他同一批已显示
+   “已下载 xxx.srt”的视频不受影响，无需重新搜索。
 6. 字幕不一定与视频时间轴完全同步；有分段或多个版本时，请先核对候选与视频。
 
 七、命令行用法（只搜索，不自动重命名）

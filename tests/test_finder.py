@@ -1,3 +1,4 @@
+import errno
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -66,6 +67,61 @@ class SubtitleTests(unittest.TestCase):
                 app.download(self.item, self.candidate)
             self.assertEqual(list(self.folder.iterdir()), [self.item.video])
             app.download(self.item, self.candidate)
+        self.assertEqual(self.target.read_bytes(), self.data)
+
+    def test_download_tolerates_transient_fsync_bad_descriptor(self):
+        # CloudDrive2/WinFsp mounts can transiently reject FlushFileBuffers.
+        error = OSError(errno.EBADF, "Bad file descriptor")
+        with patch.object(app, "fetch", return_value=self.data), \
+                patch.object(app.os, "fsync", side_effect=error):
+            saved = app.download(self.item, self.candidate)
+        self.assertEqual(saved, self.target)
+        self.assertEqual(self.target.read_bytes(), self.data)
+        self.assertFalse(list(self.folder.glob("*.part")))
+
+    def test_download_retries_transient_bad_descriptor_while_writing(self):
+        real_write = app._write_subtitle_temp
+        error = OSError(errno.EBADF, "Bad file descriptor")
+        calls = []
+
+        def flaky_write(temporary, data):
+            calls.append(1)
+            if len(calls) == 1:
+                raise error
+            real_write(temporary, data)
+
+        with patch.object(app, "fetch", return_value=self.data), \
+                patch.object(app, "_write_subtitle_temp", side_effect=flaky_write) as writer, \
+                patch.object(app.time, "sleep") as sleep:
+            saved = app.download(self.item, self.candidate)
+        self.assertEqual(writer.call_count, 2)
+        self.assertEqual(sleep.call_count, 1)
+        self.assertEqual(sleep.call_args.args[0], app.DOWNLOAD_RETRY_DELAY)
+        self.assertEqual(saved, self.target)
+        self.assertEqual(self.target.read_bytes(), self.data)
+        self.assertFalse(list(self.folder.glob("*.part")))
+
+    def test_download_gives_up_after_persistent_bad_descriptor_without_partial_srt(self):
+        error = OSError(errno.EBADF, "Bad file descriptor")
+        with patch.object(app, "fetch", return_value=self.data), \
+                patch.object(app, "_write_subtitle_temp", side_effect=error) as writer, \
+                patch.object(app.time, "sleep") as sleep:
+            with self.assertRaises(OSError) as caught:
+                app.download(self.item, self.candidate)
+        self.assertEqual(caught.exception.errno, errno.EBADF)
+        self.assertIn(f"已尝试 {app.DOWNLOAD_WRITE_ATTEMPTS} 次", str(caught.exception))
+        self.assertEqual(writer.call_count, app.DOWNLOAD_WRITE_ATTEMPTS)
+        self.assertEqual(sleep.call_count, app.DOWNLOAD_WRITE_ATTEMPTS - 1)
+        self.assertFalse(self.target.exists())
+        self.assertFalse(list(self.folder.glob("*.part")))
+        self.assertEqual(list(self.folder.iterdir()), [self.item.video])
+
+    def test_cleanup_failure_cannot_mask_successfully_saved_subtitle(self):
+        error = OSError(errno.EBADF, "Bad file descriptor")
+        with patch.object(app, "fetch", return_value=self.data), \
+                patch.object(app, "_discard_subtitle_temp", side_effect=error):
+            saved = app.download(self.item, self.candidate)
+        self.assertEqual(saved, self.target)
         self.assertEqual(self.target.read_bytes(), self.data)
 
     def test_concurrent_file_is_preserved(self):

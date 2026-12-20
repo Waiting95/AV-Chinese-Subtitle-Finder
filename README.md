@@ -1,10 +1,10 @@
-# AV中文字幕批量查找（SubtitleFinder）v1.1.1
+# AV中文字幕批量查找（SubtitleFinder）v1.1.2
 
 Windows 上的视频文件名规范化与中文字幕查找工具。它可以在用户确认后，把磁力下载产生的杂乱视频名整理为统一格式，再从规范后的文件名提取番号，到 Subtitle Cat 查找标记为 `translated from Chinese` 的字幕，并保存为与视频同名的 `.srt`。
 
 - [GitHub 仓库](https://github.com/Waiting95/AV-Chinese-Subtitle-Finder)
-- [v1.1.1 Release](https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/tag/v1.1.1)
-- [下载 SubtitleFinder.exe（v1.1.1）](https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/download/v1.1.1/SubtitleFinder.exe)
+- [v1.1.2 Release](https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/tag/v1.1.2)
+- [下载 SubtitleFinder.exe（v1.1.2）](https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/download/v1.1.2/SubtitleFinder.exe)
 
 `SubtitleFinder.exe` 是 Windows x64 单文件免安装版，目标电脑不需要安装 Python，也不需要安装第三方运行库。首次启动时单文件程序需要解压到临时目录，可能等待几秒。
 
@@ -120,7 +120,8 @@ flowchart TD
 - 搜索只向网站发送识别出的番号，不发送目录或广告前缀。例如 `JUR-928-U-LTX.mp4` 发送 `JUR-928`。
 - 以下情况会跳过搜索：同目录已有同名 `.srt`；番号后含独立的 `-C` 或 `-UC` 标记（包括 `-UC（说明）`、`-UC(说明)`、`-C【说明】`、`-UC-LTX`）；无法识别番号。`UCODE`、`CH` 不属于中文字幕标记。
 - 下载会先校验 SRT 时间码，再写入视频目录中的临时文件，成功后才生成最终 `.srt`。目标 `.srt` 已存在时绝不覆盖；下载后再扫描会显示 `已跳过：同名字幕已存在`。
-- 「未搜索到中文字幕」表示本次没有可用候选；「查询失败，可重试」表示请求出错，可再次搜索；部分候选查询失败时，其余候选仍可下载。
+- 保存到 115/CloudDrive2 等网盘挂载盘时，虚拟文件系统偶尔对有效句柄瞬时返回 `[Errno 9] Bad file descriptor`。v1.1.2 对此类 `fsync` 错误采用尽力而为策略，对写入或改名的瞬时 `EBADF` 自动退避重试最多 3 次；临时文件清理异常也不会把已经成功保存的字幕误报为失败。若重试后仍失败，会显示 `下载失败：[Errno 9] 写入字幕文件失败（已尝试 3 次）`，最终 `.srt` 不会只写入一半，稍后重试即可。
+- 「未搜索到中文字幕」表示本次没有可用候选；「查询失败，可重试」表示请求出错，可再次搜索；「下载失败：原因」表示候选已找到，但下载请求或本地保存失败，原因会附在冒号后，可稍后重试。部分候选查询失败时，其余候选仍可下载。
 - 更换文件夹或编辑路径会清空旧列表。重命名完成后自动重扫；搜索和下载期间界面按钮会暂时禁用。
 
 ## 从源码运行
@@ -146,7 +147,7 @@ python subtitle_finder.py "D:\视频" --recursive --download
 python -m unittest discover -s tests -v
 ```
 
-测试覆盖：全部指定命名示例、广告/站点前缀、普通数字与常见技术名不误识别、`UCODE`/`CH` 边界、幂等与不重复 `-U`、`-UC` 在 `-LTX` 前且不重复 U、v1.1.0 错误规范化名称的自动纠正、所有支持的扩展名及大小写、现有目标/批量目标冲突不覆盖、执行前目标才出现的竞争情况、无法识别不改名、子文件夹递归、重命名后重扫与跳过规则、同名 SRT 保存链路、失败状态、小写名称纠正，以及 GUI 的预览/取消/确认/刷新流程。
+测试覆盖：全部指定命名示例、广告/站点前缀、普通数字与常见技术名不误识别、`UCODE`/`CH` 边界、幂等与不重复 `-U`、`-UC` 在 `-LTX` 前且不重复 U、v1.1.0 错误规范化名称的自动纠正、所有支持的扩展名及大小写、现有目标/批量目标冲突不覆盖、执行前目标才出现的竞争情况、无法识别不改名、子文件夹递归、重命名后重扫与跳过规则、同名 SRT 保存链路、失败状态、小写名称纠正、网盘挂载盘瞬时 `fsync`/写入 `EBADF` 容错与重试、清理失败不掩盖成功，以及 GUI 的预览/取消/确认/刷新流程。
 
 自行构建免安装 exe（PyInstaller 版本与发布时一致）：
 
@@ -156,7 +157,15 @@ python -m venv .venv
 .\.venv\Scripts\python -m PyInstaller --noconfirm --clean --onefile --windowed --name SubtitleFinder --version-file version_info.txt subtitle_finder.py
 ```
 
-产物为 `dist\SubtitleFinder.exe`。`version_info.txt` 为 Windows 文件属性提供 v1.1.1 版本资源。发布时将该 exe 上传到对应 GitHub Release；仓库不跟踪构建目录和二进制。
+产物为 `dist\SubtitleFinder.exe`。`version_info.txt` 为 Windows 文件属性提供 v1.1.2 版本资源。发布时将该 exe 上传到对应 GitHub Release；仓库不跟踪构建目录和二进制。
+
+## v1.1.2 更新内容
+
+- 修复在 115/CloudDrive2 等 WinFsp 虚拟盘上保存字幕时偶发 `[Errno 9] Bad file descriptor` 导致误报“下载失败”的问题。
+- `os.fsync` 遇到 `EBADF`、`EINVAL`、`ENOTSUP` 等不支持或瞬时错误时改为尽力而为，不再因此丢弃已成功写入并校验的字幕。
+- 写入、刷新或发布临时文件时若出现瞬时 `EBADF`，自动退避重试最多 3 次；其他磁盘错误和已存在目标仍不会被误重试或覆盖。
+- 临时文件清理失败不再掩盖已成功保存的最终 `.srt`；持续失败时显示“写入字幕文件失败（已尝试 3 次）”，最终字幕不会留下半成品。
+- 新增 4 项网盘挂载盘保存容错测试，全部 26 项测试通过；重新打包 64 位 Windows 免安装 exe。
 
 ## v1.1.1 更新内容
 

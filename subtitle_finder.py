@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+import errno
 from html.parser import HTMLParser
 from pathlib import Path
 import os
@@ -19,9 +20,14 @@ from urllib.request import Request, urlopen
 import webbrowser
 
 
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 __version__ = VERSION
 BASE = "https://www.subtitlecat.com/"
+DOWNLOAD_WRITE_ATTEMPTS = 3
+DOWNLOAD_RETRY_DELAY = 0.25
+# CloudDrive/WinFsp-style mounts may reject a durability flush transiently.
+# The buffered write already succeeded, so fsync is an optional durability hint.
+FSYNC_BEST_EFFORT_ERRNOS = {errno.EBADF, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP}
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".m4v", ".ts"}
 CODE_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2,8})[-_ ]?(\d{2,6})(?![A-Za-z0-9])")
 RESTORED_RE = re.compile(r"(?<![A-Za-z])restored(?![A-Za-z])", re.I)
@@ -336,6 +342,26 @@ def srt_looks_valid(data: bytes) -> bool:
     return bool(re.search(r"\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}", sample))
 
 
+def _write_subtitle_temp(temporary: Path, data: bytes) -> None:
+    with temporary.open("wb") as stream:
+        stream.write(data)
+        stream.flush()
+        try:
+            os.fsync(stream.fileno())
+        except OSError as exc:
+            if exc.errno not in FSYNC_BEST_EFFORT_ERRNOS:
+                raise
+
+
+def _discard_subtitle_temp(temporary: Path) -> None:
+    try:
+        temporary.unlink(missing_ok=True)
+    except OSError:
+        # A leftover uniquely named .part is harmless and must not hide a
+        # successfully published final subtitle.
+        pass
+
+
 def download(item: Item, candidate: Candidate) -> Path:
     url = candidate.zh_url or candidate.tw_url
     if not url:
@@ -349,16 +375,31 @@ def download(item: Item, candidate: Candidate) -> Path:
     with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".part", delete=False) as file:
         temporary = Path(file.name)
     try:
-        with temporary.open("wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if os.name == "nt":
-            temporary.rename(destination)  # Windows refuses an existing destination.
-        else:
-            os.link(temporary, destination)
+        for attempt in range(DOWNLOAD_WRITE_ATTEMPTS):
+            try:
+                _write_subtitle_temp(temporary, data)
+                if os.name == "nt":
+                    os.rename(temporary, destination)  # Windows refuses an existing destination.
+                else:
+                    os.link(temporary, destination)
+                break
+            except OSError as exc:
+                # Some virtual/cloud filesystems transiently return EBADF for
+                # a valid handle while the mount is busy. Retry with backoff;
+                # real conflicts and other errors are never retried.
+                if exc.errno != errno.EBADF:
+                    raise
+                if attempt + 1 >= DOWNLOAD_WRITE_ATTEMPTS:
+                    raise OSError(
+                        exc.errno,
+                        f"写入字幕文件失败（已尝试 {DOWNLOAD_WRITE_ATTEMPTS} 次）：{exc.strerror or exc}",
+                    ) from exc
+                time.sleep(DOWNLOAD_RETRY_DELAY * (attempt + 1))
     finally:
-        temporary.unlink(missing_ok=True)
+        try:
+            _discard_subtitle_temp(temporary)
+        except OSError:
+            pass
     return destination
 
 
