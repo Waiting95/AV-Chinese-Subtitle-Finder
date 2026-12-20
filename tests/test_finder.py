@@ -30,12 +30,14 @@ class SubtitleTests(unittest.TestCase):
                              [app.BASE + "subs/1/demo.html"])
 
     def test_skip_rules(self):
-        for suffix in ["-UC", "-C", "-UCODE"]:
+        for suffix in ["-UC", "-C", "-UCODE", "-UC（说明）", "-UC(说明)", "-C【说明】"]:
             (self.folder / f"DEMO-234{suffix}.mp4").touch()
         self.target.touch()
         statuses = {i.video.stem: i.status for i in app.scan_folder(self.folder)}
         self.assertEqual(statuses["DEMO-234-UCODE"], "待搜索")
         for name in ["DEMO-123", "DEMO-234-C", "DEMO-234-UC"]:
+            self.assertIn("已跳过", statuses[name])
+        for name in ["DEMO-234-UC（说明）", "DEMO-234-UC(说明)", "DEMO-234-C【说明】"]:
             self.assertIn("已跳过", statuses[name])
 
     def test_ninth_candidate_and_retry_states(self):

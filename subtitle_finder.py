@@ -272,7 +272,7 @@ def has_chinese_video_marker(item: Item) -> bool:
     if not match:
         return False
     suffix = item.video.stem[match.end():]
-    return bool(re.search(r"[-_](?:UC|C)(?=$|[-_.\s])", suffix, re.I))
+    return bool(re.search(r"[-_](?:UC|C)(?![A-Za-z0-9])", suffix, re.I))
 
 
 def skip_unneeded(item: Item) -> bool:
