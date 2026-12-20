@@ -1,12 +1,12 @@
-中文字幕批量查找（SubtitleFinder）v1.1.0 使用说明
+中文字幕批量查找（SubtitleFinder）v1.1.1 使用说明
 ============================================================
 
 一、下载与启动
 --------------
-1. 推荐使用 GitHub Release 中的 SubtitleFinder.exe（v1.1.0，Windows x64 免安装单文件版）。
+1. 推荐使用 GitHub Release 中的 SubtitleFinder.exe（v1.1.1，Windows x64 免安装单文件版）。
    目标电脑不需要安装 Python，也不需要安装第三方运行库。
    项目地址：https://github.com/Waiting95/subtitle-finder
-   下载地址：https://github.com/Waiting95/subtitle-finder/releases/download/v1.1.0/SubtitleFinder.exe
+   下载地址：https://github.com/Waiting95/subtitle-finder/releases/download/v1.1.1/SubtitleFinder.exe
 2. 双击 SubtitleFinder.exe 即可打开中文图形界面。单文件版首次启动需要解压到临时目录，可能等待几秒。
 3. 也可以从源码运行（只需要 Python 3 和 Tkinter，不需要第三方库）：双击“启动字幕查找.bat”。
 
@@ -27,17 +27,28 @@
    番号前的广告、站点前缀会被忽略，例如 4k688.com@、WWW.98T.LA@、489155.com@、hhd800.com@。
    纯数字和日期不会被当成番号；常见拍摄/技术词（如 IMG_123456、VIDEO_2024）中的字母数字段也会被过滤，
    没有番号格式的普通说明同样不会被识别。
-2. 规范名称的格式为：番号[-U][-LTX][-C|-UC]，只保留下列特殊标记：
+2. 规范名称只保留下列特殊标记，按是否含 -UC 分两类组合：
+   - 不含 -UC 时：格式为 番号[-U][-LTX][-C]。
+   - 含 -UC 时：格式为 番号-UC[-LTX]。-UC 是不可拆分的整体标记，必须放在 -LTX 前面；
+     UC 自带的 U 已经满足 U 标记，不能再额外添加 -U。
+   具体规则：
    - restored：增加 -U，不区分大小写。例：MEYD-911_restored.mp4 → MEYD-911-U.mp4。
-   - LTX：规范成 -U-LTX，不区分大小写。例：JUR-928-LTX.mp4 → JUR-928-U-LTX.mp4。
+   - LTX（不含 -UC 时）：规范成 -U-LTX，不区分大小写。例：JUR-928-LTX.mp4 → JUR-928-U-LTX.mp4。
      同时出现 restored 和 LTX 时仍然只生成一个 -U-LTX：
      JUR-928_restored_LTX.mp4 → JUR-928-U-LTX.mp4。
      已经含有独立的 -U 或已经规范过的名称不会重复添加。
    - -C：表示视频自带中文字幕，保留 -C。例：JUR-040-C.mp4 → JUR-040-C.mp4。
-   - -UC：表示视频自带中文字幕，保留 -UC。例：SNOS-419-UC.mp4 → SNOS-419-UC.mp4。
-     后面的说明文字或全角/半角括号会被清理：
+   - -UC：表示视频自带中文字幕，整体保留 -UC，不拆成 U 和 C，也不放到 LTX 后面。
+     例：SNOS-419-UC.mp4 → SNOS-419-UC.mp4；后面的说明文字或全角/半角括号会被清理：
      JUR-819-UC（强逼儿媳）.mp4 → JUR-819-UC.mp4；
      JUR-819-UC(说明).mp4 → JUR-819-UC.mp4。
+   - -UC 与 LTX 同时出现：正确结果是 番号-UC-LTX，只保留 UC 自带的一个 U，
+     不生成 番号-U-LTX-UC。例：
+     EBWH-294-UC-LTX（儿媳被下药）.mkv → EBWH-294-UC-LTX.mkv；
+     JUR-928_LTX_UC.mp4 → JUR-928-UC-LTX.mp4。
+     同时有 restored 时仍为 番号-UC-LTX，不再叠加 -U。
+     旧版 v1.1.0 曾错误生成的 EBWH-294-U-LTX-UC.mkv，重新扫描后会预览为
+     EBWH-294-UC-LTX.mkv，确认重命名即可纠正；旧错误名不会重复保留 U。
 3. 没有特殊标记时，规范名称就是“番号 + 原扩展名”，不要自动添加 -U：
    JUR-928.mp4 → JUR-928.mp4。
 4. 标记必须是独立的 -C/-UC，不能是其他单词的一部分：
@@ -60,6 +71,9 @@ JUR-928.mp4                         → JUR-928.mp4
 JUR-819-UC（强逼儿媳）.mp4          → JUR-819-UC.mp4
 JUR-819-UC(说明).mp4                → JUR-819-UC.mp4
 JUR-928_restored_LTX.mp4            → JUR-928-U-LTX.mp4
+EBWH-294-UC-LTX（儿媳被下药）.mkv  → EBWH-294-UC-LTX.mkv
+EBWH-294-U-LTX-UC.mkv               → EBWH-294-UC-LTX.mkv（纠正旧版错误顺序）
+JUR-928_restored_UC_LTX.mp4         → JUR-928-UC-LTX.mp4（UC 已含 U，不再叠加）
 JUR-040-C.mp4                       → JUR-040-C.mp4
 JUR-040-UCODE.mp4                   → JUR-040.mp4（不识别为 UC）
 JUR-040-CH.mp4                      → JUR-040.mp4（不识别为 C）
@@ -68,7 +82,7 @@ JUR-040-CH.mp4                      → JUR-040.mp4（不识别为 C）
 五、列表状态与安全保护
 ----------------------
 “可重命名”：已识别番号、规范名称不同于原名，且目标不存在、没有批量重名。只对此类项目执行重命名。
-“视频自带中文字幕”：原始文件名含有效的 -C 或 -UC。名称不规范时仍可被重命名，之后搜索会跳过。
+“视频自带中文字幕”：文件名含有效的 -C 或 -UC（包括规范的 -UC-LTX）。名称不规范时仍可被重命名，之后搜索会跳过。
 “无需修改”：已经是规范名称，不会改动。
 “需要手动处理”：无法识别番号（规范文件名显示“未识别”），原文件保持不动，不参与字幕搜索。
 “冲突：目标已存在”：规范名称对应的文件已存在，不会覆盖；执行前工具还会再次检查目标。
@@ -88,7 +102,7 @@ JUR-040-CH.mp4                      → JUR-040.mp4（不识别为 C）
 ------------------
 1. 重命名后列表会自动刷新。搜索前和下载前工具会再次检查同名 .srt 及 -C/-UC 标记：
    同目录已有同名 .srt 时显示“已跳过：同名字幕已存在”；
-   有 -C 或 -UC 时显示“已跳过：视频标记含中文字幕”。
+   有 -C 或 -UC 时显示“已跳过：视频标记含中文字幕”。-UC-LTX 里的 -UC 依然被正确识别，不会去搜索字幕。
 2. 目前自动搜索来源为 Subtitle Cat。只接受搜索结果中明确标注“translated from Chinese”的条目，
    并且标题要与番号匹配；详情页必须有简体或繁体 SRT 链接，优先下载简体。
    没有这种来源时显示“未搜索到中文字幕”，不会下载其他来源的机器翻译。

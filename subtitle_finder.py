@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen
 import webbrowser
 
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 __version__ = VERSION
 BASE = "https://www.subtitlecat.com/"
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".m4v", ".ts"}
@@ -103,12 +103,19 @@ def normalize_video_name(path: Path) -> Path | None:
     has_u = bool(RESTORED_RE.search(stem)) or has_ltx or bool(EXISTING_U_RE.search(suffix))
     chinese = _chinese_marker(suffix)
     parts = [code]
-    if has_u:
-        parts.append("U")
-    if has_ltx:
-        parts.append("LTX")
-    if chinese:
-        parts.append(chinese)
+    if chinese == "UC":
+        # UC is one atomic marker and already contains the U. Keep it before
+        # LTX and never add a second U: CODE-UC-LTX, not CODE-U-LTX-UC.
+        parts.append("UC")
+        if has_ltx:
+            parts.append("LTX")
+    else:
+        if has_u:
+            parts.append("U")
+        if has_ltx:
+            parts.append("LTX")
+        if chinese:
+            parts.append(chinese)
     return path.with_name("-".join(parts) + path.suffix)
 
 

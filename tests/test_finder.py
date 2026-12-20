@@ -141,7 +141,11 @@ class NormalizationTests(unittest.TestCase):
             "MEYD-911_restored.mp4": "MEYD-911-U.mp4",
             "JUR-928_restored_LTX.mp4": "JUR-928-U-LTX.mp4",
             "JUR-928-restored-LTX-C.mp4": "JUR-928-U-LTX-C.mp4",
-            "JUR-928_LTX_UC.mp4": "JUR-928-U-LTX-UC.mp4",
+            "JUR-928_LTX_UC.mp4": "JUR-928-UC-LTX.mp4",
+            "JUR-928_restored_UC.mp4": "JUR-928-UC.mp4",
+            "JUR-928_restored_UC_LTX.mp4": "JUR-928-UC-LTX.mp4",
+            "JUR-928-UC-LTX.mp4": "JUR-928-UC-LTX.mp4",
+            "JUR-928-U-LTX-UC.mp4": "JUR-928-UC-LTX.mp4",
             "JUR-928-U-LTX.mp4": "JUR-928-U-LTX.mp4",
             "JUR-928-U.mp4": "JUR-928-U.mp4",
             "JUR-928-U-C.mp4": "JUR-928-U-C.mp4",
@@ -158,6 +162,56 @@ class NormalizationTests(unittest.TestCase):
                 self.assertEqual(normalized.name, expected)
                 # Applying the rule again must leave the canonical name untouched.
                 self.assertEqual(app.normalize_video_name(normalized), normalized)
+
+    def test_uc_with_ltx_keeps_uc_before_ltx_and_never_duplicates_u(self):
+        cases = {
+            "EBWH-294-UC-LTX（儿媳被下药）.mkv": "EBWH-294-UC-LTX.mkv",
+            "EBWH-294-UC-LTX（儿媳被下药） .mkv": "EBWH-294-UC-LTX.mkv",
+            "EBWH-294-UC-LTX(说明).mp4": "EBWH-294-UC-LTX.mp4",
+            "EBWH-294-UC_LTX.mp4": "EBWH-294-UC-LTX.mp4",
+            "EBWH-294-LTX-UC.mp4": "EBWH-294-UC-LTX.mp4",
+            "EBWH-294-restored-UC-LTX.mp4": "EBWH-294-UC-LTX.mp4",
+            # Repair names already rewritten by the buggy v1.1.0 ordering.
+            "EBWH-294-U-LTX-UC.mkv": "EBWH-294-UC-LTX.mkv",
+            "EBWH-294-U-LTX-UC.mp4": "EBWH-294-UC-LTX.mp4",
+        }
+        for original, expected in cases.items():
+            with self.subTest(original=original):
+                normalized = app.normalize_video_name(Path(original))
+                self.assertIsNotNone(normalized)
+                self.assertEqual(normalized.name, expected)
+                self.assertNotIn("U-LTX-UC", normalized.name)
+                self.assertNotIn("-U-UC", normalized.name)
+                self.assertEqual(app.normalize_video_name(normalized), normalized)
+
+    def test_uc_ltx_rename_rescan_skips_and_repairs_v110_output(self):
+        original = self.make_video("EBWH-294-UC-LTX（儿媳被下药）.mkv", b"original arrangement")
+        legacy = self.make_video("EBWH-295-U-LTX-UC.mp4", b"wrongly normalized by v1.1.0")
+        items = app.scan_folder(self.folder)
+        preview = self.by_name(items)
+        self.assertEqual(preview[original.name].normalized.name, "EBWH-294-UC-LTX.mkv")
+        self.assertEqual(preview[original.name].normalize_status, app.NORMALIZE_CHINESE)
+        self.assertTrue(preview[original.name].can_rename)
+        self.assertEqual(preview[legacy.name].normalized.name, "EBWH-295-UC-LTX.mp4")
+        self.assertTrue(preview[legacy.name].can_rename)
+
+        succeeded, failed = app.rename_videos(items)
+        self.assertEqual((succeeded, failed), (2, []))
+        corrected = self.folder / "EBWH-294-UC-LTX.mkv"
+        repaired = self.folder / "EBWH-295-UC-LTX.mp4"
+        self.assertFalse(original.exists())
+        self.assertFalse(legacy.exists())
+        self.assertEqual(corrected.read_bytes(), b"original arrangement")
+        self.assertEqual(repaired.read_bytes(), b"wrongly normalized by v1.1.0")
+        self.assertEqual({path.name for path in self.folder.iterdir()}, {corrected.name, repaired.name})
+
+        after = self.by_name(app.scan_folder(self.folder))
+        for name in ("EBWH-294-UC-LTX.mkv", "EBWH-295-UC-LTX.mp4"):
+            with self.subTest(name=name):
+                self.assertEqual(after[name].normalize_status, app.NORMALIZE_CHINESE)
+                self.assertEqual(after[name].status, "已跳过：视频标记含中文字幕")
+                self.assertFalse(after[name].can_rename)
+                self.assertEqual(app.normalize_video_name(after[name].video), after[name].video)
 
     def test_ucode_and_ch_are_not_chinese_marker_codes(self):
         cases = {

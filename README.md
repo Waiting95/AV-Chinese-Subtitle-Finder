@@ -1,10 +1,10 @@
-# 中文字幕批量查找（SubtitleFinder）v1.1.0
+# 中文字幕批量查找（SubtitleFinder）v1.1.1
 
 Windows 上的视频文件名规范化与中文字幕查找工具。它可以在用户确认后，把磁力下载产生的杂乱视频名整理为统一格式，再从规范后的文件名提取番号，到 Subtitle Cat 查找标记为 `translated from Chinese` 的字幕，并保存为与视频同名的 `.srt`。
 
 - [GitHub 仓库](https://github.com/Waiting95/subtitle-finder)
-- [v1.1.0 Release](https://github.com/Waiting95/subtitle-finder/releases/tag/v1.1.0)
-- [下载 SubtitleFinder.exe（v1.1.0）](https://github.com/Waiting95/subtitle-finder/releases/download/v1.1.0/SubtitleFinder.exe)
+- [v1.1.1 Release](https://github.com/Waiting95/subtitle-finder/releases/tag/v1.1.1)
+- [下载 SubtitleFinder.exe（v1.1.1）](https://github.com/Waiting95/subtitle-finder/releases/download/v1.1.1/SubtitleFinder.exe)
 
 `SubtitleFinder.exe` 是 Windows x64 单文件免安装版，目标电脑不需要安装 Python，也不需要安装第三方运行库。首次启动时单文件程序需要解压到临时目录，可能等待几秒。
 
@@ -58,16 +58,21 @@ flowchart TD
 
 ### 标记与输出顺序
 
-规范名称的格式为：`番号[-U][-LTX][-C|-UC]`，方括号中的部分按原文件中的特殊标记出现。
+规范名称按标记分两类组合：
+
+- **不含 `-UC` 时**：`番号[-U][-LTX][-C]`，例如 `番号-U-LTX`、`番号-U-LTX-C`。
+- **含 `-UC` 时**：`番号-UC[-LTX]`。`-UC` 是不可拆分的整体标记，**必须放在 `-LTX` 前面**；`UC` 自带的 `U` 同时满足 U 标记，不再额外添加 `-U`。
 
 | 原始文件名中的标记 | 规范结果 | 说明 |
 | --- | --- | --- |
 | 无特殊标记 | `番号 + 原扩展名` | 例如 `JUR-928.mp4` 仍是 `JUR-928.mp4`，**不会自动加 `-U`** |
-| `restored` | `番号-U` | 不区分大小写；已有独立的 `-U` 时不会重复添加 |
-| `LTX` | `番号-U-LTX` | 不区分大小写；带 `LTX` 就同时需要 `U`，并且只生成一个 `U` |
-| 同时有 `restored` 和 `LTX` | `番号-U-LTX` | 只生成一个 `-U-LTX`，重复扫描也不会再叠加 |
+| `restored` | `番号-U` | 不区分大小写；已有独立的 `-U` 时不会重复添加（不含 `-UC` 时） |
+| `LTX` | `番号-U-LTX` | 不区分大小写；不带 `-UC` 时，带 `LTX` 就生成一个 `-U-LTX` |
+| 同时有 `restored` 和 `LTX` | `番号-U-LTX` | 只生成一个 `-U-LTX`，重复扫描也不会再叠加（不含 `-UC` 时） |
 | `-C` | `番号-C` | 表示视频本身带中文字幕，保留该标记；`CH` 不会被当成 `C` |
-| `-UC` | `番号-UC` | 表示视频本身带中文字幕，保留该标记；`UCODE` 不会被当成 `UC` |
+| `-UC` | `番号-UC` | 表示视频本身带中文字幕，整体保留该标记；`UCODE` 不会被当成 `UC` |
+| `-UC` 与 `LTX` 同时出现 | `番号-UC-LTX` | `-UC` 保持在 `-LTX` 之前，只保留 `UC` 里的一个 `U`，**不会生成 `番号-U-LTX-UC`** |
+| `restored` 与 `-UC` 同时出现 | `番号-UC` | `-UC` 已自带 `U`，不再额外添加 `-U`；若同时有 `LTX` 则为 `番号-UC-LTX` |
 
 ### 实例
 
@@ -80,6 +85,9 @@ flowchart TD
 | `JUR-928.mp4` | `JUR-928.mp4` |
 | `MEYD-911_restored.mp4` | `MEYD-911-U.mp4` |
 | `JUR-928_restored_LTX.mp4` | `JUR-928-U-LTX.mp4` |
+| `EBWH-294-UC-LTX（儿媳被下药）.mkv` | `EBWH-294-UC-LTX.mkv`（UC 在 LTX 前，只一个 U） |
+| `EBWH-294-U-LTX-UC.mkv` | `EBWH-294-UC-LTX.mkv`（自动纠正 v1.1.0 的错误顺序） |
+| `JUR-928_restored_UC_LTX.mp4` | `JUR-928-UC-LTX.mp4`（UC 已含 U，不再叠加） |
 | `JUR-928-U-LTX.mp4` | `JUR-928-U-LTX.mp4`（幂等，不重复添加） |
 | `JUR-928-U.mp4` | `JUR-928-U.mp4`（保留已有的 `-U`） |
 | `JUR-040-C.mp4` | `JUR-040-C.mp4` |
@@ -110,7 +118,7 @@ flowchart TD
 
 - 只接受番号匹配、且同一搜索结果行标为 `translated from Chinese` 的条目；详情页必须有简体（`download_zh-CN`）或繁体（`download_zh-TW`）SRT 下载链接，工具优先下载简体。来源标签由 Subtitle Cat 提供。
 - 搜索只向网站发送识别出的番号，不发送目录或广告前缀。例如 `JUR-928-U-LTX.mp4` 发送 `JUR-928`。
-- 以下情况会跳过搜索：同目录已有同名 `.srt`；番号后含独立的 `-C` 或 `-UC` 标记（包括 `-UC（说明）`、`-UC(说明)`、`-C【说明】`）；无法识别番号。`UCODE`、`CH` 不属于中文字幕标记。
+- 以下情况会跳过搜索：同目录已有同名 `.srt`；番号后含独立的 `-C` 或 `-UC` 标记（包括 `-UC（说明）`、`-UC(说明)`、`-C【说明】`、`-UC-LTX`）；无法识别番号。`UCODE`、`CH` 不属于中文字幕标记。
 - 下载会先校验 SRT 时间码，再写入视频目录中的临时文件，成功后才生成最终 `.srt`。目标 `.srt` 已存在时绝不覆盖；下载后再扫描会显示 `已跳过：同名字幕已存在`。
 - 「未搜索到中文字幕」表示本次没有可用候选；「查询失败，可重试」表示请求出错，可再次搜索；部分候选查询失败时，其余候选仍可下载。
 - 更换文件夹或编辑路径会清空旧列表。重命名完成后自动重扫；搜索和下载期间界面按钮会暂时禁用。
@@ -138,7 +146,7 @@ python subtitle_finder.py "D:\视频" --recursive --download
 python -m unittest discover -s tests -v
 ```
 
-测试覆盖：全部指定命名示例、广告/站点前缀、普通数字与常见技术名不误识别、`UCODE`/`CH` 边界、幂等与不重复 `-U`、所有支持的扩展名及大小写、现有目标/批量目标冲突不覆盖、执行前目标才出现的竞争情况、无法识别不改名、子文件夹递归、重命名后重扫与跳过规则、同名 SRT 保存链路、失败状态、小写名称纠正，以及 GUI 的预览/取消/确认/刷新流程。
+测试覆盖：全部指定命名示例、广告/站点前缀、普通数字与常见技术名不误识别、`UCODE`/`CH` 边界、幂等与不重复 `-U`、`-UC` 在 `-LTX` 前且不重复 U、v1.1.0 错误规范化名称的自动纠正、所有支持的扩展名及大小写、现有目标/批量目标冲突不覆盖、执行前目标才出现的竞争情况、无法识别不改名、子文件夹递归、重命名后重扫与跳过规则、同名 SRT 保存链路、失败状态、小写名称纠正，以及 GUI 的预览/取消/确认/刷新流程。
 
 自行构建免安装 exe（PyInstaller 版本与发布时一致）：
 
@@ -148,7 +156,14 @@ python -m venv .venv
 .\.venv\Scripts\python -m PyInstaller --noconfirm --clean --onefile --windowed --name SubtitleFinder --version-file version_info.txt subtitle_finder.py
 ```
 
-产物为 `dist\SubtitleFinder.exe`。`version_info.txt` 为 Windows 文件属性提供 v1.1.0 版本资源。发布时将该 exe 上传到对应 GitHub Release；仓库不跟踪构建目录和二进制。
+产物为 `dist\SubtitleFinder.exe`。`version_info.txt` 为 Windows 文件属性提供 v1.1.1 版本资源。发布时将该 exe 上传到对应 GitHub Release；仓库不跟踪构建目录和二进制。
+
+## v1.1.1 更新内容
+
+- 修复 `-UC` 与 `LTX` 同时出现时的规范化错误：正确格式为 `番号-UC-LTX`，`UC` 必须在 `LTX` 前，且 `UC` 自带的 `U` 已满足 U 标记，不再额外添加 `-U`。
+- 截图样例 `EBWH-294-UC-LTX（儿媳被下药）.mkv` 现在规范为 `EBWH-294-UC-LTX.mkv`。
+- 兼容修复旧版错误结果：`EBWH-294-U-LTX-UC.mkv` 会重新规范为 `EBWH-294-UC-LTX.mkv`，重命名后仍正确识别为视频自带中文字幕并跳过字幕搜索。
+- 新增 UC＋LTX 顺序、单一 U、幂等、重命名后重扫跳过及旧版错误名称纠正的回归测试，重新打包 64 位 Windows 免安装 exe。
 
 ## v1.1.0 更新内容
 
