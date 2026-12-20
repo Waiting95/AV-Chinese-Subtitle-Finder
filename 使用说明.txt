@@ -1,12 +1,12 @@
-中文字幕批量查找（SubtitleFinder）v1.1.1 使用说明
+AV中文字幕批量查找（SubtitleFinder）v1.1.1 使用说明
 ============================================================
 
 一、下载与启动
 --------------
 1. 推荐使用 GitHub Release 中的 SubtitleFinder.exe（v1.1.1，Windows x64 免安装单文件版）。
    目标电脑不需要安装 Python，也不需要安装第三方运行库。
-   项目地址：https://github.com/Waiting95/subtitle-finder
-   下载地址：https://github.com/Waiting95/subtitle-finder/releases/download/v1.1.1/SubtitleFinder.exe
+   项目地址：https://github.com/Waiting95/AV-Chinese-Subtitle-Finder
+   下载地址：https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/download/v1.1.1/SubtitleFinder.exe
 2. 双击 SubtitleFinder.exe 即可打开中文图形界面。单文件版首次启动需要解压到临时目录，可能等待几秒。
 3. 也可以从源码运行（只需要 Python 3 和 Tkinter，不需要第三方库）：双击“启动字幕查找.bat”。
 

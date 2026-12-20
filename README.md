@@ -1,10 +1,10 @@
-# 中文字幕批量查找（SubtitleFinder）v1.1.1
+# AV中文字幕批量查找（SubtitleFinder）v1.1.1
 
 Windows 上的视频文件名规范化与中文字幕查找工具。它可以在用户确认后，把磁力下载产生的杂乱视频名整理为统一格式，再从规范后的文件名提取番号，到 Subtitle Cat 查找标记为 `translated from Chinese` 的字幕，并保存为与视频同名的 `.srt`。
 
-- [GitHub 仓库](https://github.com/Waiting95/subtitle-finder)
-- [v1.1.1 Release](https://github.com/Waiting95/subtitle-finder/releases/tag/v1.1.1)
-- [下载 SubtitleFinder.exe（v1.1.1）](https://github.com/Waiting95/subtitle-finder/releases/download/v1.1.1/SubtitleFinder.exe)
+- [GitHub 仓库](https://github.com/Waiting95/AV-Chinese-Subtitle-Finder)
+- [v1.1.1 Release](https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/tag/v1.1.1)
+- [下载 SubtitleFinder.exe（v1.1.1）](https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/download/v1.1.1/SubtitleFinder.exe)
 
 `SubtitleFinder.exe` 是 Windows x64 单文件免安装版，目标电脑不需要安装 Python，也不需要安装第三方运行库。首次启动时单文件程序需要解压到临时目录，可能等待几秒。
 
