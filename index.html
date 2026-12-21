@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SubtitleFinder · 中文字幕批量查找</title><link rel="icon" href="logo.svg">
+<style>
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:25px}body{margin:0;background:#eef1eb;color:#101c19;font:15px/1.75 "Noto Sans SC","Microsoft YaHei UI",sans-serif;--line:#bdc8bf;--sub:#4f625a;--a:#0f766a;--b:#005fb8;--c:#4455d8;--mono:Consolas,monospace}
+body:before{content:"";display:block;height:5px;background:linear-gradient(90deg,var(--a) 33.33%,var(--b) 33.33% 66.67%,var(--c) 66.67%)}
+main{width:min(1320px,92%);margin:auto}a,button{color:inherit;cursor:pointer;text-decoration:none;font:inherit}button{padding:0;background:none;border:none}a:hover,button:hover{color:var(--b)}a:focus-visible,button:focus-visible,summary:focus-visible{outline:3px solid var(--c);outline-offset:4px}
+header,nav,.brand,.meta,.actions,.line,footer,.tools,.tabs{display:flex;align-items:center}header,footer,.line{justify-content:space-between}header{height:76px;border-bottom:1px solid var(--line)}.brand{gap:10px;font-size:19px;font-weight:700;letter-spacing:-.5px}.brand img{width:34px;height:34px}.brand small,nav,.meta,.line,.tools,footer{font-size:13px;color:var(--sub)}.brand small{letter-spacing:1px;font-weight:400;margin-left:5px}nav{gap:30px}nav a:last-child,.tabs{border:1px solid var(--line);border-radius:5px;padding:4px 12px}
+section{border-bottom:1px solid var(--line);padding:50px 0 62px}.hero{display:grid;grid-template-columns:1.62fr 1fr;gap:8%;align-items:center;padding:clamp(58px,5vw,86px) 0}
+.meta{gap:13px}.meta i{width:25px;height:1px;background:var(--line)}.meta b{color:#101c19}
+h1,h2,h3{font-family:"Noto Serif SC","Source Han Serif SC",SimSun,serif;margin:0;line-height:1.24;letter-spacing:-.045em}h1{font-size:clamp(58px,5.85vw,86px);margin:22px 0 24px;font-weight:750}p{margin:0;color:#394e46}.intro{max-width:600px;font-size:17px;line-height:1.95;text-wrap:pretty}
+.actions{gap:26px;margin:30px 0 15px}.cta{background:#101c19;color:white;border-radius:5px;padding:13px 22px;display:inline-flex;align-items:center;gap:12px;font-weight:600}.cta:hover{background:var(--a);color:white}.link{border-bottom:1px solid #9daea3;font-size:14px}.fine{font-size:13px;color:var(--sub)}
+aside{border-top:2px solid;padding-top:13px;margin-top:28px}.line{padding-bottom:13px}.line strong{font-size:15px;color:#12231d}.step{border-top:1px solid var(--line);padding:20px 0;display:grid;grid-template-columns:36px 1fr;gap:16px;align-items:center}.step i{display:grid;place-items:center;background:var(--tone);width:35px;height:35px;color:white;font:600 14px var(--mono);border-radius:6px}.step b{font:700 20px "Noto Serif SC",SimSun,serif}.step code{display:block;color:var(--sub);font:14px/1.5 var(--mono);margin-top:5px;overflow-wrap:anywhere}.step em{color:var(--tone);font-style:normal;font-weight:bold}.step:last-of-type{border-bottom:1px solid var(--line)}aside .fine{margin-top:15px}.line button{font-size:13px;color:var(--a)}
+h2{color:#101c19;font-size:clamp(32px,3vw,46px)}h2 small{font:14px var(--mono);margin-right:18px;color:var(--sub);letter-spacing:0}.tools{justify-content:space-between;margin-bottom:28px;gap:18px;flex-wrap:wrap}.tabs{padding:3px}.tabs button{padding:6px 16px;border-radius:3px}.tabs [aria-pressed=true]{background:#142620;color:white}
+.shot{display:block;width:100%;cursor:zoom-in}.shot img,dialog img{width:100%;display:block;border-radius:8px}.shot img{box-shadow:0 12px 35px #13251d19}.under{margin-top:19px;gap:20px}.columns{display:grid;grid-template-columns:repeat(3,1fr);gap:4%;margin-top:44px}article{border-top:2px solid var(--tone);padding-top:19px}h3{font-size:25px;margin-bottom:14px}.faq{display:grid;grid-template-columns:1fr 1.6fr;gap:6%}details{border-top:1px solid var(--line);padding:16px 0}summary{cursor:pointer;font-weight:600}details p{margin-top:12px}footer{padding:28px 0 42px;flex-wrap:wrap;gap:18px}footer .brand{color:#101c19;font-size:16px}dialog{padding:0;border:none;background:none;max-width:96vw;max-height:96vh}dialog::backdrop{background:#091210e8}dialog img{max-height:88vh;object-fit:contain}dialog button{display:block;margin-left:auto;color:white;padding:6px 12px}
+@media(max-width:940px){.hero{grid-template-columns:1fr;gap:36px}aside{margin:0}.intro{max-width:none}.columns,.faq{grid-template-columns:1fr;gap:28px}.brand small{display:none}nav{gap:15px}h1{font-size:clamp(38px,10vw,72px)}}
+@media(max-width:620px){nav a:not(:last-child){display:none}.hero,section{padding:36px 0}.intro{font-size:15px}.actions{gap:16px}.cta{padding:12px 14px;font-size:14px}.tabs button{padding:7px 14px}.under{display:block}.brand{font-size:17px}h2 small{margin-right:10px}.meta{gap:8px}.meta i{width:15px}.step code{font-size:13px}header{height:64px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+<main id="top">
+<header><a class="brand" href="#top"><img src="logo.svg" alt="">SubtitleFinder<small>字幕查找器</small></a><nav><a href="#studio">界面预览</a><a href="#features">功能</a><a href="#faq">常见问题</a><a href="https://github.com/Waiting95/AV-Chinese-Subtitle-Finder">GitHub ↗</a></nav></header>
+<section class="hero"><div>
+<div class="meta"><b>Studio v2.0.1</b><i></i>Windows x64<i></i>源码公开</div>
+<h1>一批视频，<br>配好中文字幕。</h1>
+<p class="intro">选一个文件夹，按番号批量查找中文字幕。<br>字幕与视频同名，PotPlayer 打开视频时就能自动加载。</p>
+<div class="actions"><a class="cta" href="https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/download/v2.0.1/SubtitleFinder-v2.0.1.exe"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2v13m-5-5 5 5 5-5M3 15v6h18v-6"/></svg>下载 Windows 版</a><a class="link" href="https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/tag/v2.0.1">查看更新日志 ↗</a></div>
+<p class="fine">38.8 MiB　·　免安装　·　无需 Python</p></div>
+<aside><div class="line"><strong>从视频到字幕</strong><button id="next">换个示例 ↻</button></div>
+<div aria-live="polite">
+<div class="step" style="--tone:var(--a)"><i>01</i><div><b>识别番号</b><code id="raw">4k688.com@<em>JUR-928</em>-LTX.mp4</code></div></div>
+<div class="step" style="--tone:var(--b)"><i>02</i><div><b>确认重命名</b><code id="video">JUR-928-U-LTX<em>.mp4</em></code></div></div>
+<div class="step" style="--tone:var(--c)"><i>03</i><div><b>保存同名字幕</b><code id="sub">JUR-928-U-LTX<em>.srt</em></code></div></div>
+</div><p class="fine">命名示例 · 也可以保留原名，直接搜索字幕。</p></aside></section>
+<section id="studio"><div class="tools"><h2><small>01</small>三栏工作台</h2><div class="tabs" role="group" aria-label="界面预览"><button aria-pressed="true" data-img="dark">深色</button><button aria-pressed="false" data-img="light">浅色</button><button aria-pressed="false" data-img="compare">文件名对比</button></div></div>
+<button class="shot" aria-label="放大界面截图"><img id="screen" src="dark.png" alt="深色工作台"></button><div class="line under"><span>左侧筛选任务，中间核对文件名，右侧查看字幕候选与保存位置。</span><button id="zoom">放大查看 ↗</button></div></section>
+<section id="features"><h2><small>02</small>再扫一遍，只查需要的。</h2><div class="columns">
+<article style="--tone:var(--a)"><h3>跳过已有字幕</h3><p>每次扫描都检查同名 .srt 和文件名中的 -C、-UC 标记。删掉外置字幕后，下次扫描会重新判断。</p></article>
+<article style="--tone:var(--b)"><h3>同一番号，只查一次</h3><p>多个版本共享一次查询。没找到字幕的番号默认缓存 7 天，找到的候选保留 24 小时。需要最新结果时，可以强制重查。</p></article>
+<article style="--tone:var(--c)"><h3>只选中文来源</h3><p>只展示 Subtitle Cat 标记为 translated from Chinese 的候选。可查看简繁体选项，每个视频只保存一份同名 SRT。</p></article>
+</div></section>
+<section class="faq" id="faq"><h2><small>03</small>常见问题</h2><div>
+<details open><summary>第一次使用，从哪里开始？</summary><p>下载并运行 EXE，选择目录后点击「扫描」。按需确认改名，点击「批量搜索」，最后检查候选并下载。程序未经数字签名，可在<a class="link" href="https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/tag/v2.0.1">发布页</a>核对 SHA-256。</p></details>
+<details><summary>会上传视频或文件夹清单吗？</summary><p>扫描和命名在本机完成。搜索会向 Subtitle Cat 发送番号，下载时访问字幕链接。视频和文件夹清单留在本机。</p></details>
+<details><summary>有中文字幕，为什么没搜到？</summary><p>来源标记不符的候选会被过滤。如果之前没有找到，可能仍在缓存有效期内，可以选中视频强制重新搜索。</p></details>
+<details><summary>会覆盖我已有的字幕吗？</summary><p>不会。保存前会检查目标文件，已有同名字幕会跳过。建议先确认视频名称，再下载字幕。</p></details>
+</div></section>
+<footer><a class="brand" href="#top"><img src="logo.svg" alt="">SubtitleFinder</a><a href="https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/issues">反馈问题 ↗</a><a href="#top">回到顶部 ↑</a></footer>
+</main>
+<dialog aria-label="界面大图"><button>关闭 ×</button><img alt="工作台大图"></dialog>
+<script>
+const $=s=>document.querySelector(s), examples=[['4k688.com@','JUR-928','-LTX','-U-LTX','.mp4'],['','ABC-123','_restored_wm','-U-LTX','.mkv'],['WWW.98T.LA@','MEYD-911','_restored','-U','.mp4']]
+let n=0
+$('#next').onclick=()=>{const [prefix,id,tail,out,ext]=examples[++n%examples.length];$('#raw').innerHTML=prefix+'<em>'+id+'</em>'+tail+ext;$('#video').innerHTML=id+out+'<em>'+ext+'</em>';$('#sub').innerHTML=id+out+'<em>.srt</em>'}
+const image=$('#screen'),dialog=$('dialog')
+document.querySelectorAll('[data-img]').forEach(btn=>btn.onclick=()=>{document.querySelectorAll('[data-img]').forEach(b=>b.setAttribute('aria-pressed',b===btn));image.src=btn.dataset.img+'.png';image.alt=btn.textContent+'工作台'})
+$('.shot').onclick=$('#zoom').onclick=()=>{$('dialog img').src=image.src;dialog.showModal()}
+dialog.onclick=()=>dialog.close()
+</script></html>
+
