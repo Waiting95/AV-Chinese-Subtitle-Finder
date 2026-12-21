@@ -4,36 +4,73 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 from dataclasses import dataclass, field
 import errno
+import html
 from html.parser import HTMLParser
+import math
 from pathlib import Path
 import os
+import random
 import tempfile
 from http.client import HTTPException
 import queue
 import re
 import threading
 import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 import webbrowser
 
+from rate_limiter import AdaptiveRateLimiter, RequestCancelled, parse_retry_after
+from search_cache import (
+    Candidate,
+    SearchCache,
+)
+from search_scheduler import (
+    OUTCOME_CANCELLED,
+    OUTCOME_ERROR,
+    OUTCOME_FOUND,
+    OUTCOME_NOT_FOUND,
+    OUTCOME_PARTIAL,
+    QueryOutcome,
+    SearchScheduler,
+    SearchStats,
+    SkipDecision,
+)
+from settings import (
+    DEFAULT_SETTINGS,
+    SettingsError,
+    SettingsStore,
+    SearchSettings,
+    app_data_dir,
+    cache_path_for,
+    parse_settings_fields,
+    settings_path_for,
+)
 
-VERSION = "1.1.2"
+VERSION = "2.0.1"
 __version__ = VERSION
 BASE = "https://www.subtitlecat.com/"
 DOWNLOAD_WRITE_ATTEMPTS = 3
 DOWNLOAD_RETRY_DELAY = 0.25
+# CloudDrive/115 can lose a newly written temporary item before os.rename
+# publishes it (WinError 2 / ENOENT). Re-stage with a fresh temporary file for
+# these transient filesystem errors, just as the existing code retries EBADF.
+DOWNLOAD_RETRYABLE_ERRNOS = frozenset({errno.EBADF, errno.ENOENT})
 # CloudDrive/WinFsp-style mounts may reject a durability flush transiently.
 # The buffered write already succeeded, so fsync is an optional durability hint.
 FSYNC_BEST_EFFORT_ERRNOS = {errno.EBADF, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP}
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".m4v", ".ts"}
 CODE_RE = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2,8})[-_ ]?(\d{2,6})(?![A-Za-z0-9])")
 RESTORED_RE = re.compile(r"(?<![A-Za-z])restored(?![A-Za-z])", re.I)
+RESTORED_WM_RE = re.compile(r"(?<![A-Za-z0-9])restored_wm(?![A-Za-z0-9])", re.I)
 LTX_RE = re.compile(r"(?<![A-Za-z])LTX(?![A-Za-z])", re.I)
 EXISTING_U_RE = re.compile(r"[-_](U)(?![A-Za-z0-9])", re.I)
 CHINESE_MARKER_RE = re.compile(r"[-_](UC|C)(?![A-Za-z0-9])", re.I)
+TRAILING_NOTE_RE = re.compile(r"(?:\s*(?:（[^（）]*）|\([^()]*\)|【[^【】]*】|\[[^\[\]]*\]))+\s*$")
 # Domain-looking tokens before the real code (for example hhd800.com@JUR-928)
 # must not win the "first code-like string" contest.
 COMMON_TLDS = {
@@ -54,7 +91,45 @@ NON_CODE_PREFIXES = {
     "USB", "VID", "VIDEO", "WEBRIP", "WIFI", "XVID",
 }
 TIMEOUT = 18
+MIN_REQUEST_INTERVAL = 0.5
+EXTRA_HTTP_RETRIES = 2
+TRANSIENT_RETRY_BASE_DELAY = 1.0
+MAX_HTTP_RESPONSE_BYTES = 2_000_000
 HEADERS = {"User-Agent": f"Mozilla/5.0 (compatible; SubtitleFinder/{VERSION})", "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6"}
+
+
+class AccessRestrictedError(RuntimeError):
+    """The site returned a refusal, verification page or maintenance page."""
+
+
+class PageFormatError(RuntimeError):
+    """HTTP 200 did not contain the expected normal page structure."""
+
+
+class ResourceGoneError(RuntimeError):
+    """An explicit 404/410 response for a candidate download URL."""
+
+    def __init__(self, status: int, url: str):
+        self.status = status
+        self.url = url
+        super().__init__(f"HTTP {status}，下载地址已失效")
+
+
+class _TransientHTTPError(RuntimeError):
+    """A retryable timeout/network/5xx failure that is never a negative cache."""
+
+
+class _RateLimitedResponse(RuntimeError):
+    def __init__(self, status: int, retry_after: float | None):
+        self.status = status
+        self.retry_after = retry_after
+        super().__init__(f"HTTP {status}（网站请求受限）")
+
+
+class _PermanentHTTPError(RuntimeError):
+    def __init__(self, status: int):
+        self.status = status
+        super().__init__(f"HTTP {status}")
 
 
 def _first_plausible_code(text: str, start: int = 0) -> re.Match[str] | None:
@@ -81,7 +156,8 @@ def _code_match(text: str) -> re.Match[str] | None:
 
 
 def extract_code(filename: str) -> str | None:
-    m = _code_match(Path(filename).stem)
+    stem, _ = _split_trailing_notes(Path(filename).stem)
+    m = _code_match(stem)
     return f"{m.group(1).upper()}-{m.group(2)}" if m else None
 
 
@@ -90,22 +166,32 @@ def _chinese_marker(suffix: str) -> str | None:
     return match.group(1).upper() if match else None
 
 
+def _split_trailing_notes(stem: str) -> tuple[str, str]:
+    """Split trailing bracketed remarks so they are preserved, not treated as tags."""
+    match = TRAILING_NOTE_RE.search(stem)
+    if not match:
+        return stem, ""
+    return stem[:match.start()], stem[match.start():]
+
+
 def normalize_video_name(path: Path) -> Path | None:
     """Return the canonical video path, or None when no code can be extracted.
 
-    Only the basename changes: the parent directory and original extension are
-    preserved. Existing files and subtitle sidecars are never touched here.
+    Only the basename changes: the parent directory, original extension and
+    trailing bracketed remarks are preserved. Existing files and subtitle
+    sidecars are never touched here.
     """
     path = Path(path)
     if path.suffix.lower() not in VIDEO_EXTS:
         return None
-    stem = path.stem
+    stem, note = _split_trailing_notes(path.stem)
     match = _code_match(stem)
     if not match:
         return None
     code = f"{match.group(1).upper()}-{match.group(2)}"
     suffix = stem[match.end():]
-    has_ltx = bool(LTX_RE.search(stem))
+    # restored_wm is a watermark-release marker equivalent to LTX.
+    has_ltx = bool(LTX_RE.search(stem)) or bool(RESTORED_WM_RE.search(stem))
     has_u = bool(RESTORED_RE.search(stem)) or has_ltx or bool(EXISTING_U_RE.search(suffix))
     chinese = _chinese_marker(suffix)
     parts = [code]
@@ -122,7 +208,7 @@ def normalize_video_name(path: Path) -> Path | None:
             parts.append("LTX")
         if chinese:
             parts.append(chinese)
-    return path.with_name("-".join(parts) + path.suffix)
+    return path.with_name("-".join(parts) + note + path.suffix)
 
 
 def code_in_title(title: str, code: str) -> bool:
@@ -248,14 +334,6 @@ def title_score(title: str, code: str) -> int:
     return score
 
 
-@dataclass
-class Candidate:
-    title: str
-    page_url: str
-    zh_url: str | None = None
-    tw_url: str | None = None
-
-
 NORMALIZE_RENAMEABLE = "可重命名"
 NORMALIZE_UNCHANGED = "无需修改"
 NORMALIZE_CHINESE = "视频自带中文字幕"
@@ -275,13 +353,15 @@ class Item:
     normalized: Path | None = None
     normalize_status: str = ""
     can_rename: bool = False
+    # Human-readable provenance of the latest search result, shown in the
+    # separate “查询方式” column (本地跳过 / 缓存命中 / 新增番号 / …).
+    query_mode: str = "待搜索"
 
 
-def search(code: str) -> list[Candidate]:
-    url = BASE + "index.php?search=" + quote(code)
+def search_results_from_rows(rows: list[tuple[str, str, str]], code: str) -> list[Candidate]:
     found: list[Candidate] = []
     seen = set()
-    for href, title, origin in search_rows(fetch(url)):
+    for href, title, origin in rows:
         if not re.search(r"\btranslated\s+from\s+Chinese\b", origin, re.I):
             continue
         if not re.match(r"^/?subs/\d+/.+\.html$", href, re.I) or not code_in_title(title, code):
@@ -294,8 +374,22 @@ def search(code: str) -> list[Candidate]:
     return found
 
 
-def inspect(candidate: Candidate) -> Candidate:
-    for href, anchor_id, _ in links(fetch(candidate.page_url)):
+def search(code: str) -> list[Candidate]:
+    """Legacy unfiltered-by-validation search used by v1.1.x callers/tests.
+
+    The v1.2.0 client uses a separately validated page fetch/parser.  The
+    ``translated from Chinese`` origin filter is identical in both paths.
+    """
+
+    url = BASE + "index.php?search=" + quote(code)
+    return search_results_from_rows(search_rows(fetch(url)), code)
+
+
+def _fill_detail_links(
+    candidate: Candidate,
+    page_links: list[tuple[str, str, str]],
+) -> Candidate:
+    for href, anchor_id, _ in page_links:
         if not re.match(r"^/?subs/\d+/.+\.srt$", href, re.I):
             continue
         if anchor_id == "download_zh-CN":
@@ -303,6 +397,10 @@ def inspect(candidate: Candidate) -> Candidate:
         elif anchor_id == "download_zh-TW":
             candidate.tw_url = absolute_url(href)
     return candidate
+
+
+def inspect(candidate: Candidate) -> Candidate:
+    return _fill_detail_links(candidate, links(fetch(candidate.page_url)))
 
 
 def find_for_item(item: Item) -> Item:
@@ -327,7 +425,6 @@ def find_for_item(item: Item) -> Item:
         else:
             if candidate.zh_url or candidate.tw_url:
                 item.candidates.append(candidate)
-        time.sleep(0.2)
     if item.candidates:
         item.status = f"找到 {len(item.candidates)} 个中文来源字幕"
         if failed:
@@ -337,9 +434,431 @@ def find_for_item(item: Item) -> Item:
     return item
 
 
+_BLOCKED_PAGE_PATTERNS = (
+    (
+        r"<title\b[^>]*>[^<]*(?:just a moment|attention required|access denied|"
+        r"too many requests|checking your browser|ddos-guard|verify you are human)",
+        "网站返回访问验证或拒绝页面",
+    ),
+    (
+        r"cf-chl-|challenge-platform|__cf_chl|g-recaptcha|h-captcha|cf-turnstile|"
+        r"checking your browser before accessing|verify (?:that )?you are human",
+        "网站要求验证码或浏览器验证",
+    ),
+    (
+        r"<title\b[^>]*>[^<]*(?:under maintenance|maintenance mode|site maintenance)",
+        "网站正在维护",
+    ),
+    (
+        r"site is under maintenance|currently under maintenance|down for maintenance|"
+        r"网站维护中|系统维护中",
+        "网站正在维护",
+    ),
+)
+
+
+def _plain_fragment(fragment: str) -> str:
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", fragment)).split())
+
+
+def _html_title(text: str) -> str:
+    match = re.search(r"<title\b[^>]*>(.*?)</title>", text, re.I | re.S)
+    return _plain_fragment(match.group(1)) if match else ""
+
+
+def _blocked_page_reason(text: str) -> str:
+    for pattern, reason in _BLOCKED_PAGE_PATTERNS:
+        if re.search(pattern, text, re.I):
+            return reason
+    return ""
+
+
+def _input_value(text: str, input_name: str) -> str | None:
+    for tag in re.findall(r"<input\b[^>]*>", text, re.I | re.S):
+        name_match = re.search(
+            r"\bname\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))", tag, re.I
+        )
+        if not name_match:
+            continue
+        name = next(group for group in name_match.groups() if group is not None)
+        if html.unescape(name).casefold() != input_name.casefold():
+            continue
+        value_match = re.search(
+            r"\bvalue\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))", tag, re.I
+        )
+        if not value_match:
+            return ""
+        value = next((group for group in value_match.groups() if group is not None), "")
+        return html.unescape(value)
+    return None
+
+
+def validate_search_page(data: bytes, code: str) -> list[tuple[str, str, str]]:
+    """Validate HTTP-200 search HTML and return parsed result rows.
+
+    This is intentionally stricter than the v1.1.x parser: a blank page, a
+    homepage, an unrelated search, a challenge page, a changed title/template,
+    or a result count that disagrees with the rows is an exception.  Only a
+    normal page whose declared result count matches the parsed rows can become
+    a complete (possibly zero-result) query conclusion.
+    """
+
+    if not data or not data.strip():
+        raise PageFormatError("搜索页返回空白内容")
+    text = data.decode("utf-8", errors="replace")
+    blocked = _blocked_page_reason(text)
+    if blocked:
+        raise AccessRestrictedError(blocked)
+    title = _html_title(text)
+    title_folded = title.casefold()
+    if "subtitle cat" not in title_folded or not title_folded.startswith(
+        code.casefold() + " subtitles"
+    ):
+        raise PageFormatError("搜索页标题与查询番号不匹配，可能返回了首页、无关页面或网站结构已变化")
+    if not re.search(
+        r"<form\b[^>]*\baction\s*=\s*[\"'][^\"']*index\.php[^\"']*[\"']",
+        text, re.I | re.S,
+    ):
+        raise PageFormatError("搜索页缺少正常搜索表单，网站结构可能已变化")
+    form_value = _input_value(text, "search")
+    if form_value is None or form_value.strip().casefold() != code.casefold():
+        raise PageFormatError("搜索页搜索框与请求番号不一致，可能返回了无关页面")
+    declared_counts: list[int] = []
+    for heading in re.findall(r"<h2\b[^>]*>(.*?)</h2>", text, re.I | re.S):
+        match = re.search(r"([0-9][0-9,]*)\s+subtitles?\s+found\b", _plain_fragment(heading), re.I)
+        if match:
+            declared_counts.append(int(match.group(1).replace(",", "")))
+    if not declared_counts:
+        raise PageFormatError("搜索页缺少正常结果数量标题，可能返回了异常或改版页面")
+    rows = search_rows(data)
+    declared = declared_counts[0]
+    if declared != len(rows):
+        raise PageFormatError(
+            f"搜索页声明 {declared} 条结果，但只解析到 {len(rows)} 条，结构可能已变化"
+        )
+    return rows
+
+
+def parse_detail_page(data: bytes, candidate: Candidate) -> Candidate:
+    """Validate a normal detail page and fill its zh-CN / zh-TW links."""
+
+    if not data or not data.strip():
+        raise PageFormatError("字幕详情页返回空白内容")
+    text = data.decode("utf-8", errors="replace")
+    blocked = _blocked_page_reason(text)
+    if blocked:
+        raise AccessRestrictedError(blocked)
+    title = _html_title(text).casefold()
+    if "subtitle cat" not in title:
+        raise PageFormatError("字幕详情页标题异常，可能返回了无关或改版页面")
+    page_links = links(data)
+    if not any(
+        anchor_id.casefold().startswith("download_") for _, anchor_id, _ in page_links
+    ):
+        raise PageFormatError("字幕详情页缺少下载区域，网站结构可能已变化")
+    return _fill_detail_links(candidate, page_links)
+
+
+class SubtitleCatClient:
+    """Validated Subtitle Cat network client using one shared rate limiter.
+
+    Every search page, candidate detail page, download and automatic retry
+    calls ``limiter.acquire``.  One retry is one HTTP attempt and therefore one
+    permit; no per-video sleep is used.
+    """
+
+    def __init__(
+        self,
+        limiter: AdaptiveRateLimiter,
+        *,
+        extra_retries: int = EXTRA_HTTP_RETRIES,
+        retry_base_delay: float = TRANSIENT_RETRY_BASE_DELAY,
+        timeout: float = TIMEOUT,
+        random_func=random.random,
+        monotonic=time.monotonic,
+        sleeper=time.sleep,
+    ) -> None:
+        if extra_retries < 0:
+            raise ValueError("extra_retries must not be negative")
+        self.limiter = limiter
+        self.extra_retries = int(extra_retries)
+        self.retry_base_delay = max(0.0, float(retry_base_delay))
+        self.timeout = float(timeout)
+        self._random = random_func
+        self._monotonic = monotonic
+        self._sleep = sleeper
+
+    @staticmethod
+    def _error_text(exc: BaseException) -> str:
+        message = str(exc)
+        return message or type(exc).__name__
+
+    def _pause_after_failure(self, delay: float, stop_check) -> None:
+        if delay <= 0:
+            if stop_check():
+                raise RequestCancelled("搜索任务已取消")
+            return
+        deadline = self._monotonic() + delay
+        while True:
+            if stop_check():
+                raise RequestCancelled("搜索任务已取消")
+            remaining = deadline - self._monotonic()
+            if remaining <= 0:
+                return
+            # Short slices make cancellation responsive even if an injected
+            # sleeper is the real blocking function.
+            self._sleep(min(remaining, 0.05))
+
+    def _http_get(self, url: str, stop_check) -> bytes:
+        """Perform one HTTP attempt under the global limiter."""
+
+        with self.limiter.acquire(stop_check) as permit:
+            request = Request(url, headers=HEADERS)
+            try:
+                response = urlopen(request, timeout=self.timeout)
+            except HTTPError as exc:
+                status = int(exc.code)
+                headers = exc.headers
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                value = headers.get("Retry-After") if headers is not None else None
+                retry_after = parse_retry_after(value)
+                if retry_after is not None:
+                    # Honour Retry-After on any error response, not only the
+                    # two status codes for which the site commonly sends it.
+                    permit.rate_limited(retry_after)
+                if status in (429, 503):
+                    if retry_after is None:
+                        permit.rate_limited(None)
+                    raise _RateLimitedResponse(status, retry_after) from exc
+                if status == 403:
+                    raise AccessRestrictedError("网站返回 HTTP 403（访问受限）") from exc
+                if status in (404, 410):
+                    raise ResourceGoneError(status, url) from exc
+                if status in (408, 425) or status >= 500:
+                    raise _TransientHTTPError(f"HTTP {status}") from exc
+                raise _PermanentHTTPError(status) from exc
+            except (URLError, TimeoutError, HTTPException, OSError) as exc:
+                raise _TransientHTTPError(self._error_text(exc)) from exc
+            try:
+                with response:
+                    status = int(getattr(response, "status", 200))
+                    if status != 200:
+                        raise _PermanentHTTPError(status)
+                    data = response.read(MAX_HTTP_RESPONSE_BYTES + 1)
+            except (HTTPException, TimeoutError, OSError) as exc:
+                raise _TransientHTTPError(self._error_text(exc)) from exc
+            if len(data) > MAX_HTTP_RESPONSE_BYTES:
+                raise RuntimeError("响应超过 2 MB")
+            permit.succeeded()
+            return data
+
+    def _request_with_retries(self, url: str, stop_check) -> bytes:
+        last_error = ""
+        for attempt in range(self.extra_retries + 1):
+            if stop_check():
+                raise RequestCancelled("搜索任务已取消")
+            try:
+                return self._http_get(url, stop_check)
+            except _RateLimitedResponse as exc:
+                last_error = f"网站请求受限（HTTP {exc.status}）"
+                if attempt >= self.extra_retries:
+                    raise RuntimeError(
+                        f"{last_error}，已重试 {self.extra_retries} 次"
+                    ) from exc
+                # The limiter already applied Retry-After or its own global
+                # exponential pause. The next acquire waits for that pause.
+                continue
+            except _TransientHTTPError as exc:
+                last_error = self._error_text(exc)
+                if attempt >= self.extra_retries:
+                    raise RuntimeError(
+                        f"网络请求失败：{last_error}（已重试 {self.extra_retries} 次）"
+                    ) from exc
+                delay = self.retry_base_delay * (2 ** attempt) * (
+                    0.75 + 0.5 * max(0.0, min(1.0, self._random()))
+                )
+                self._pause_after_failure(delay, stop_check)
+            except (RequestCancelled, AccessRestrictedError, ResourceGoneError, _PermanentHTTPError):
+                raise
+        raise RuntimeError(last_error or "网络请求失败")
+
+    def query(self, code: str, stop_check) -> QueryOutcome:
+        try:
+            search_url = BASE + "index.php?search=" + quote(code)
+            data = self._request_with_retries(search_url, stop_check)
+            rows = validate_search_page(data, code)
+            candidates = search_results_from_rows(rows, code)
+        except RequestCancelled:
+            return QueryOutcome(OUTCOME_CANCELLED)
+        except AccessRestrictedError as exc:
+            return QueryOutcome(OUTCOME_ERROR, error=str(exc), access_restricted=True)
+        except Exception as exc:
+            return QueryOutcome(OUTCOME_ERROR, error=self._error_text(exc))
+
+        if not candidates:
+            return QueryOutcome(OUTCOME_NOT_FOUND)
+
+        accepted: list[Candidate] = []
+        failed_details = 0
+        last_error = ""
+        restricted = False
+        for candidate in candidates:
+            if stop_check():
+                return QueryOutcome(OUTCOME_CANCELLED)
+            try:
+                detail_data = self._request_with_retries(candidate.page_url, stop_check)
+                checked = parse_detail_page(detail_data, candidate)
+            except RequestCancelled:
+                return QueryOutcome(OUTCOME_CANCELLED)
+            except AccessRestrictedError as exc:
+                failed_details += 1
+                last_error = str(exc)
+                restricted = True
+                break
+            except Exception as exc:
+                failed_details += 1
+                last_error = self._error_text(exc)
+            else:
+                if checked.zh_url or checked.tw_url:
+                    accepted.append(checked)
+
+        if failed_details:
+            if restricted:
+                message = f"{last_error}（候选详情页未全部查询，未写入缓存）"
+            else:
+                message = (
+                    f"{failed_details} 个候选详情页查询失败（未写入完整缓存）：{last_error}"
+                )
+            if accepted:
+                return QueryOutcome(
+                    OUTCOME_PARTIAL, tuple(accepted), error=message,
+                    access_restricted=restricted, failed_details=failed_details,
+                )
+            return QueryOutcome(
+                OUTCOME_ERROR, error=message, access_restricted=restricted,
+                failed_details=failed_details,
+            )
+        if accepted:
+            return QueryOutcome(OUTCOME_FOUND, tuple(accepted))
+        return QueryOutcome(OUTCOME_NOT_FOUND)
+
+    def fetch_for_download(self, url: str, stop_check) -> bytes:
+        """Fetch subtitle bytes; 404/410 becomes ``ResourceGoneError``."""
+
+        return self._request_with_retries(url, stop_check)
+
+
+_SRT_TIMING_RE = re.compile(
+    r"\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}"
+)
+_ASS_TIME_RE = re.compile(r"^\s*(\d+):(\d{2}):(\d{2})[.,](\d{1,3})\s*$")
+_ASS_OVERRIDE_RE = re.compile(r"\{[^{}]*\}")
+_ASS_DRAWING_RE = re.compile(r"\{[^{}]*\\p[1-9]\d*[^{}]*\}")
+
+
+def _decode_subtitle_text(data: bytes) -> str | None:
+    """Decode SRT/ASS payloads without rejecting common legacy encodings.
+
+    Subtitle Cat occasionally serves UTF-8 files with a BOM, UTF-16 subtitle
+    files, and even ASS payloads behind an ``.srt`` URL.  This helper only
+    decodes; format-specific validation/conversion happens separately.
+    """
+
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        try:
+            return data.decode("utf-16")
+        except UnicodeDecodeError:
+            return None
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    sample = data[:1024]
+    if sample and len(sample) % 2 == 0 and sample.count(b"\x00") >= len(sample) // 4:
+        for encoding in ("utf-16-le", "utf-16-be"):
+            try:
+                text = data.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+            if _SRT_TIMING_RE.search(text) and "\x00" not in text:
+                return text
+    # Some older Chinese subtitle files are GB18030/GBK rather than UTF-8.
+    try:
+        return data.decode("gb18030")
+    except UnicodeDecodeError:
+        return None
+
+
 def srt_looks_valid(data: bytes) -> bool:
-    sample = data[:2000].decode("utf-8-sig", errors="replace")
-    return bool(re.search(r"\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}", sample))
+    text = _decode_subtitle_text(data)
+    return bool(text is not None and _SRT_TIMING_RE.search(text))
+
+
+def _ass_time_to_ms(value: str) -> int | None:
+    match = _ASS_TIME_RE.match(value)
+    if not match:
+        return None
+    hours, minutes, seconds, fraction = match.groups()
+    if int(minutes) > 59 or int(seconds) > 59:
+        return None
+    millis = int(fraction.ljust(3, "0")[:3])
+    return ((int(hours) * 60 + int(minutes)) * 60 + int(seconds)) * 1000 + millis
+
+
+def _format_srt_time(milliseconds: int) -> str:
+    hours, remainder = divmod(max(0, milliseconds), 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    seconds, millis = divmod(remainder, 1000)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{millis:03d}"
+
+
+def convert_ass_to_srt(data: bytes) -> bytes | None:
+    """Convert an ASS/SSA ``Dialogue`` stream to UTF-8 SRT.
+
+    Subtitle Cat sometimes serves a real Advanced SubStation Alpha payload
+    from a URL ending in ``-zh-CN.srt`` (or ``-zh-TW.srt``).  The old check
+    rejected it as "not valid SRT".  We now keep SRT payloads byte-for-byte
+    where valid, and convert this known alternate payload into a real SRT
+    with proper comma-decimal SRT timing.  Styling override blocks are
+    removed and ASS line breaks become real newlines.  If the bytes are
+    neither valid SRT nor a parseable ASS text, return ``None`` (the caller
+    still rejects HTML/error pages and never publishes a partial file).
+    """
+
+    text = _decode_subtitle_text(data)
+    if text is None:
+        return None
+    cues: list[tuple[int, int, str]] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.lower().startswith("dialogue:"):
+            continue
+        fields = line.split(":", 1)[1].lstrip().split(",", 9)
+        if len(fields) < 10:
+            continue
+        start = _ass_time_to_ms(fields[1])
+        end = _ass_time_to_ms(fields[2])
+        if start is None or end is None or end <= start:
+            continue
+        raw_text = fields[9]
+        if _ASS_DRAWING_RE.search(raw_text):
+            continue  # vector drawings are not readable subtitle text
+        cleaned = _ASS_OVERRIDE_RE.sub("", raw_text)
+        cleaned = cleaned.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+        cleaned = cleaned.replace("\\{", "{").replace("\\}", "}")
+        lines = [part.strip() for part in cleaned.splitlines() if part.strip()]
+        if not lines:
+            continue
+        cues.append((start, end, "\n".join(lines)))
+    if not cues:
+        return None
+    blocks = []
+    for index, (start, end, text_out) in enumerate(cues, 1):
+        blocks.append(f"{index}\n{_format_srt_time(start)} --> {_format_srt_time(end)}\n{text_out}")
+    return ("\n\n".join(blocks) + "\n").encode("utf-8")
 
 
 def _write_subtitle_temp(temporary: Path, data: bytes) -> None:
@@ -362,71 +881,116 @@ def _discard_subtitle_temp(temporary: Path) -> None:
         pass
 
 
-def download(item: Item, candidate: Candidate) -> Path:
+def _save_subtitle_atomically(destination: Path, data: bytes) -> Path:
+    """Write a subtitle through a fresh temporary and publish without clobber.
+
+    Some virtual mounts (notably CloudDrive2/115) can make a newly created
+    ``.part`` item disappear between closing it and calling ``os.rename``.
+    That surfaces as ``FileNotFoundError``/``WinError 2``. The original code
+    retried only ``EBADF``, so this transient error failed immediately. Retry
+    the *whole* staging transaction with a new temporary path, bounded by the
+    existing attempt/delay constants. An existing destination is never
+    retried or overwritten, and a persistent failure still leaves no ``.srt``.
+    """
+
+    for attempt in range(DOWNLOAD_WRITE_ATTEMPTS):
+        temporary: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=destination.parent, suffix=".part", delete=False
+            ) as file:
+                temporary = Path(file.name)
+            _write_subtitle_temp(temporary, data)
+            if os.name == "nt":
+                os.rename(temporary, destination)  # Windows refuses an existing destination.
+            else:
+                os.link(temporary, destination)
+            return destination
+        except OSError as exc:
+            # Clean the failed staging file before waiting so a retry cannot
+            # accidentally reopen/truncate it or leave a stale .part behind.
+            if temporary is not None:
+                try:
+                    _discard_subtitle_temp(temporary)
+                except OSError:
+                    pass
+                temporary = None
+            if exc.errno not in DOWNLOAD_RETRYABLE_ERRNOS:
+                raise
+            # A transient rename error must not hide a competing final file.
+            # Treat that race like every other no-overwrite conflict.
+            if destination.exists():
+                raise FileExistsError(errno.EEXIST, f"已存在：{destination.name}") from exc
+            if attempt + 1 >= DOWNLOAD_WRITE_ATTEMPTS:
+                raise OSError(
+                    exc.errno,
+                    f"写入字幕文件失败（已尝试 {DOWNLOAD_WRITE_ATTEMPTS} 次）：{exc.strerror or exc}",
+                ) from exc
+            time.sleep(DOWNLOAD_RETRY_DELAY * (attempt + 1))
+        finally:
+            if temporary is not None:
+                try:
+                    _discard_subtitle_temp(temporary)
+                except OSError:
+                    # Best-effort cleanup must never hide a published final
+                    # subtitle (or replace the original write exception).
+                    pass
+    raise OSError(errno.EIO, "写入字幕文件失败")
+
+
+def download(item: Item, candidate: Candidate, *, fetcher=None) -> Path:
     url = candidate.zh_url or candidate.tw_url
     if not url:
         raise RuntimeError("没有中文下载链接")
     destination = subtitle_path(item.video)
     if destination.exists():
         raise FileExistsError(f"已存在：{destination.name}")
-    data = fetch(url)
+    data = (fetcher or fetch)(url)
     if not srt_looks_valid(data):
-        raise RuntimeError("下载内容不是有效的 SRT 字幕")
-    with tempfile.NamedTemporaryFile(dir=destination.parent, suffix=".part", delete=False) as file:
-        temporary = Path(file.name)
-    try:
-        for attempt in range(DOWNLOAD_WRITE_ATTEMPTS):
-            try:
-                _write_subtitle_temp(temporary, data)
-                if os.name == "nt":
-                    os.rename(temporary, destination)  # Windows refuses an existing destination.
-                else:
-                    os.link(temporary, destination)
-                break
-            except OSError as exc:
-                # Some virtual/cloud filesystems transiently return EBADF for
-                # a valid handle while the mount is busy. Retry with backoff;
-                # real conflicts and other errors are never retried.
-                if exc.errno != errno.EBADF:
-                    raise
-                if attempt + 1 >= DOWNLOAD_WRITE_ATTEMPTS:
-                    raise OSError(
-                        exc.errno,
-                        f"写入字幕文件失败（已尝试 {DOWNLOAD_WRITE_ATTEMPTS} 次）：{exc.strerror or exc}",
-                    ) from exc
-                time.sleep(DOWNLOAD_RETRY_DELAY * (attempt + 1))
-    finally:
-        try:
-            _discard_subtitle_temp(temporary)
-        except OSError:
-            pass
-    return destination
+        converted = convert_ass_to_srt(data)
+        if converted is None:
+            raise RuntimeError("下载内容不是有效的 SRT，也不是可转换的 ASS/SSA 字幕")
+        data = converted
+    return _save_subtitle_atomically(destination, data)
 
 
 def subtitle_path(video: Path) -> Path:
     return video.with_suffix(".srt")
 
 
-def has_chinese_video_marker(item: Item) -> bool:
-    match = _code_match(item.video.stem)
+def chinese_video_marker(item: Item) -> str | None:
+    """Return the effective embedded-Chinese marker ('C' or 'UC'), else None."""
+
+    stem, _ = _split_trailing_notes(item.video.stem)
+    match = _code_match(stem)
     if not match:
-        return False
-    suffix = item.video.stem[match.end():]
-    return _chinese_marker(suffix) is not None
+        return None
+    suffix = stem[match.end():]
+    return _chinese_marker(suffix)
+
+
+def has_chinese_video_marker(item: Item) -> bool:
+    return chinese_video_marker(item) is not None
+
+
+def local_skip_decision(item: Item) -> SkipDecision | None:
+    """Check the current filename/filesystem only; never consult search cache."""
+
+    if not item.code:
+        return SkipDecision("unrecognized", "未识别番号，需要手动处理")
+    if has_chinese_video_marker(item):
+        return SkipDecision("chinese", "已跳过：视频标记含中文字幕")
+    if subtitle_path(item.video).is_file():
+        return SkipDecision("subtitle", "已跳过：同名字幕已存在")
+    return None
 
 
 def skip_unneeded(item: Item) -> bool:
-    if not item.code:
+    decision = local_skip_decision(item)
+    if decision is not None:
         item.candidates.clear()
-        item.status = "未识别番号，需要手动处理"
-        return True
-    if has_chinese_video_marker(item):
-        item.candidates.clear()
-        item.status = "已跳过：视频标记含中文字幕"
-        return True
-    if subtitle_path(item.video).is_file():
-        item.candidates.clear()
-        item.status = "已跳过：同名字幕已存在"
+        item.status = decision.status
+        item.query_mode = "本地跳过"
         return True
     return False
 
@@ -574,329 +1138,260 @@ def scan_folder(folder: Path, recursive: bool = False) -> list[Item]:
     return items
 
 
-def run_cli(folder: Path, recursive: bool, auto_download: bool):
-    items = scan_folder(folder, recursive)
-    recognized = sum(item.code is not None for item in items)
-    print(f"扫描到 {len(items)} 个视频：{recognized} 个已识别番号，{len(items) - recognized} 个需要手动处理")
-    print("命令行只搜索字幕，不自动重命名；如需规范化文件名，请使用图形界面的“扫描视频”→“执行重命名”。")
-    for item in items:
-        if not item.code:
-            print(f"未识别 | {item.video.name} | {item.status}")
-            continue
-        if not skip_unneeded(item):
-            find_for_item(item)
-        print(f"{item.code} | {item.video.name} | {item.status}")
-        if item.error:
-            print(f"  错误：{item.error}")
-        for candidate in item.candidates:
-            print(f"  {candidate.title} | {candidate.page_url}")
-        if auto_download and item.candidates and not skip_unneeded(item):
+class SearchSession:
+    """GUI/CLI session state shared by scheduler batches and downloads.
+
+    SQLite is opened lazily so merely previewing or renaming files never
+    creates a database.  All network operations in the session share one
+    adaptive limiter, including cache-refresh and download requests.
+    """
+
+    def __init__(self, data_dir: Path | str | None = None) -> None:
+        self.data_dir = Path(data_dir) if data_dir is not None else app_data_dir()
+        self.settings_store = SettingsStore(settings_path_for(self.data_dir))
+        self.settings = self.settings_store.load()
+        self.settings_warning = self.settings_store.warning
+        self.cache: SearchCache | None = None
+        self.cache_warning = ""
+        self.limiter = AdaptiveRateLimiter(
+            self.settings.max_concurrency, min_interval=MIN_REQUEST_INTERVAL
+        )
+        self.client = SubtitleCatClient(self.limiter)
+
+    def open_cache(self) -> SearchCache | None:
+        """Open/retry the cache without ever deleting or replacing a bad file."""
+
+        if self.cache is not None:
+            return self.cache
+        self.cache_warning = ""
+        try:
+            self.cache = SearchCache(cache_path_for(self.data_dir))
+        except Exception as exc:
+            self.cache_warning = (
+                "搜索缓存不可用，本次已降级为普通联网搜索（原数据库未删除）："
+                f"{str(exc) or type(exc).__name__}"
+            )
+            return None
+        return self.cache
+
+    def cache_for_search(self) -> SearchCache | None:
+        if not self.settings.cache_enabled:
+            return None
+        return self.open_cache()
+
+    def save_settings(self, settings: SearchSettings) -> None:
+        settings.validated()
+        self.settings_store.save(settings)
+        self.settings = settings
+        self.settings_warning = ""
+        self.limiter.set_max_concurrency(settings.max_concurrency)
+
+    def close(self) -> None:
+        if self.cache is not None:
             try:
-                print(f"  已保存：{download(item, item.candidates[0])}")
-            except (OSError, HTTPException, RuntimeError) as exc:
-                print(f"  下载失败：{exc}")
-        time.sleep(0.3)
-
-
-def run_gui():
-    import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
-
-    root = tk.Tk()
-    root.title(f"中文字幕批量查找 v{VERSION}")
-    root.geometry("1180x760")
-    root.minsize(940, 620)
-    folder_var = tk.StringVar()
-    recursive_var = tk.BooleanVar(value=False)
-    status_var = tk.StringVar(value="选择视频所在文件夹，先扫描预览规范文件名")
-    events: queue.Queue = queue.Queue()
-    items: list[Item] = []
-    busy = False
-    current_folder: Path | None = None
-
-    top = ttk.Frame(root, padding=10)
-    top.pack(fill="x")
-    folder_entry = ttk.Entry(top, textvariable=folder_var)
-    folder_entry.pack(side="left", fill="x", expand=True)
-
-    def choose_folder():
-        folder = filedialog.askdirectory()
-        if folder:
-            folder_var.set(folder)
-            scan()
-
-    folder_button = ttk.Button(top, text="选择文件夹", command=choose_folder)
-    folder_button.pack(side="left", padx=6)
-    recursive_check = ttk.Checkbutton(
-        top, text="包含子文件夹", variable=recursive_var,
-        command=lambda: scan() if folder_var.get().strip() else None,
-    )
-    recursive_check.pack(side="left")
-
-    controls = ttk.Frame(root, padding=(10, 0, 10, 8))
-    controls.pack(fill="x")
-    video_tree = ttk.Treeview(
-        root, columns=("code", "video", "normalized", "rename_status", "status"),
-        show="headings", height=11,
-    )
-    for key, label, width in (
-        ("code", "番号", 85),
-        ("video", "原始文件名", 300),
-        ("normalized", "规范文件名", 240),
-        ("rename_status", "处理状态", 190),
-        ("status", "字幕状态", 210),
-    ):
-        video_tree.heading(key, text=label)
-        video_tree.column(key, width=width, minwidth=70, anchor="w")
-    video_tree.pack(fill="both", expand=True, padx=10)
-    ttk.Label(
-        root,
-        text="流程：扫描预览 →“执行重命名”并确认 → 自动重新扫描 → 批量搜索。仅重命名视频，不改动已有 .srt。",
-        padding=(10, 8, 0, 3),
-    ).pack(anchor="w")
-    candidate_tree = ttk.Treeview(root, columns=("title", "language", "url"), show="headings", height=7)
-    for key, label, width in (("title", "字幕标题", 300), ("language", "可用语言", 100), ("url", "来源页面", 500)):
-        candidate_tree.heading(key, text=label)
-        candidate_tree.column(key, width=width, anchor="w")
-    candidate_tree.pack(fill="both", expand=True, padx=10)
-    ttk.Label(
-        root,
-        text="仅接受来源标记为 translated from Chinese 的字幕；双击候选可打开来源网页",
-        padding=(10, 6, 0, 0),
-    ).pack(anchor="w")
-    ttk.Label(root, textvariable=status_var, padding=10).pack(anchor="w")
-
-    def display_name(item: Item) -> str:
-        if current_folder is not None:
-            try:
-                return str(item.video.relative_to(current_folder))
-            except ValueError:
+                self.cache.close()
+            except Exception:
                 pass
-        return item.video.name
 
-    def normalized_text(item: Item) -> str:
-        return item.normalized.name if item.normalized is not None else "未识别"
 
-    def selected_item() -> Item | None:
-        selection = video_tree.selection()
-        return items[int(selection[0])] if selection else None
+def format_duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "正在估算"
+    value = max(0, int(math.ceil(seconds - 1e-9)))
+    hours, remainder = divmod(value, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
-    def refresh_candidates(_=None):
-        candidate_tree.delete(*candidate_tree.get_children())
-        item = selected_item()
-        if item:
-            for i, candidate in enumerate(item.candidates):
-                langs = ", ".join(x for x, ok in (("简体", candidate.zh_url), ("繁体", candidate.tw_url)) if ok)
-                candidate_tree.insert("", "end", iid=str(i), values=(candidate.title, langs, candidate.page_url))
 
-    video_tree.bind("<<TreeviewSelect>>", refresh_candidates)
+def format_bytes(size: int) -> str:
+    value = float(max(0, size))
+    if value < 1024:
+        return f"{int(value)} B"
+    if value < 1024 * 1024:
+        return f"{value / 1024:.1f} KB"
+    return f"{value / (1024 * 1024):.1f} MB"
 
-    def open_page(_=None):
-        item = selected_item()
-        selection = candidate_tree.selection()
-        if item and selection:
-            webbrowser.open(item.candidates[int(selection[0])].page_url)
 
-    candidate_tree.bind("<Double-1>", open_page)
+def format_search_stats(stats: SearchStats) -> dict[str, object]:
+    """Pure formatting used by the Tk main thread and tests."""
 
-    def set_busy(value: bool):
-        nonlocal busy
-        busy = value
-        for button in (scan_btn, rename_btn, search_btn, download_btn, all_btn, folder_entry, folder_button, recursive_check):
-            button.configure(state="disabled" if value else "normal")
+    scan = (
+        f"扫描视频：{stats.total_videos}    本地跳过：{stats.local_skipped}    "
+        f"缓存命中：{stats.cache_hits}    待联网查询：{stats.network_tasks_total}"
+    )
+    cache_details = (
+        f"同名字幕：{stats.existing_subtitles}    自带中文字幕：{stats.embedded_subtitles}    "
+        f"无法识别：{stats.unrecognized}    同番号合并：{stats.merged_videos}    "
+        f"缓存过期：{stats.expired_cache}    新增番号：{stats.new_codes}    "
+        f"失败重试：{stats.retry_codes}    强制刷新：{stats.forced_codes}"
+    )
+    progress = f"已完成：{stats.completed} / {stats.network_tasks_total} 个番号"
+    results = (
+        f"找到字幕：{stats.found}    未找到：{stats.not_found}    "
+        f"请求失败：{stats.failed}    已取消：{stats.cancelled}"
+    )
+    message_parts: list[str] = []
+    if stats.cache_warning:
+        message_parts.append(stats.cache_warning)
+    if stats.pause_remaining > 0.01:
+        seconds = int(math.ceil(stats.pause_remaining))
+        message_parts.append(
+            f"网站请求受限，正在等待 {seconds} 秒后恢复；"
+            f"当前并发已调整为 {stats.adaptive_concurrency}"
+        )
+    eta = format_duration(stats.eta_seconds)
+    live = (
+        f"当前并发：{stats.active_requests}（自适应上限 {stats.adaptive_concurrency} / "
+        f"设置 {stats.configured_concurrency}）    总耗时：{format_duration(stats.elapsed_seconds)}    "
+        f"预计剩余时间：{eta}"
+    )
+    percent = 100.0 if stats.network_tasks_total == 0 else (
+        100.0 * stats.completed / stats.network_tasks_total
+    )
+    return {
+        "scan": scan,
+        "cache_details": cache_details,
+        "progress": progress,
+        "results": results,
+        "live": live,
+        "message": " ".join(message_parts),
+        "percent": min(100.0, max(0.0, percent)),
+    }
 
-    def clear_results(*_):
-        nonlocal current_folder
-        items.clear()
-        current_folder = None
-        video_tree.delete(*video_tree.get_children())
-        candidate_tree.delete(*candidate_tree.get_children())
-        status_var.set("请选择文件夹或扫描当前路径")
 
-    folder_var.trace_add("write", clear_results)
+def find_refreshed_candidate(
+    original: Candidate, refreshed: list[Candidate]
+) -> Candidate | None:
+    """Prefer the same candidate page; otherwise fall back to an exact title."""
 
-    def scan() -> bool:
-        nonlocal current_folder
-        if busy:
-            return False
-        clear_results()
-        path = folder_var.get().strip()
-        folder = Path(path)
-        if not path or not folder.is_dir():
-            messagebox.showerror("文件夹无效", "请先选择视频所在文件夹")
-            return False
-        try:
-            items.extend(scan_folder(folder, recursive_var.get()))
-        except OSError as exc:
-            messagebox.showerror("扫描失败", str(exc))
-            return False
-        current_folder = folder
-        for i, item in enumerate(items):
-            video_tree.insert(
-                "", "end", iid=str(i),
-                values=(item.code or "未识别", display_name(item), normalized_text(item), item.normalize_status, item.status),
-            )
+    for candidate in refreshed:
+        if candidate.page_url == original.page_url:
+            return candidate
+    wanted_title = " ".join(original.title.casefold().split())
+    for candidate in refreshed:
+        if " ".join(candidate.title.casefold().split()) == wanted_title:
+            return candidate
+    return None
+
+
+def refresh_candidates_for_download(
+    target: Item,
+    session: SearchSession,
+    pool: list[Item],
+    *,
+    on_item_update=None,
+) -> tuple[QueryOutcome | None, SearchScheduler]:
+    """Ignore cache and requery the target code once after a stale download URL."""
+
+    settings = session.settings
+    cache = session.cache_for_search() if settings.cache_enabled else None
+    warning = session.cache_warning if settings.cache_enabled and cache is None else ""
+    scheduler = SearchScheduler(
+        cache, settings, session.client,
+        local_checker=local_skip_decision, limiter=session.limiter,
+        initial_cache_warning=warning,
+    )
+    group = [item for item in pool if item is target or item.code == target.code]
+    if all(item is not target for item in group):
+        group.append(target)
+    scheduler.plan(group, force_scope="all")
+    scheduler.run(on_item_update=on_item_update)
+    return scheduler.outcomes.get(target.code), scheduler
+
+
+def run_cli(
+    folder: Path,
+    recursive: bool,
+    auto_download: bool,
+    *,
+    data_dir: Path | str | None = None,
+    force: bool = False,
+):
+    """Command-line entry point using the same scheduler/cache as the GUI."""
+
+    session = SearchSession(data_dir)
+    try:
+        cache = session.cache_for_search()
+        if session.settings_warning:
+            print(f"提示：{session.settings_warning}")
+        if session.cache_warning:
+            print(f"提示：{session.cache_warning}")
+        items = scan_folder(folder, recursive)
         recognized = sum(item.code is not None for item in items)
-        renameable = sum(item.can_rename for item in items)
-        conflicts = sum(item.normalize_status.startswith("冲突") for item in items)
-        status_var.set(
-            f"扫描到 {len(items)} 个视频：{recognized} 个已识别番号，{len(items) - recognized} 个需要手动处理；"
-            f"可重命名 {renameable} 个，冲突 {conflicts} 个"
+        print(f"扫描到 {len(items)} 个视频：{recognized} 个已识别番号，{len(items) - recognized} 个需要手动处理")
+        print("命令行只搜索字幕，不自动重命名；如需规范化文件名，请使用图形界面的“扫描视频”→“执行重命名”。")
+        warning = session.cache_warning if (session.settings.cache_enabled and cache is None) else ""
+        scheduler = SearchScheduler(
+            cache, session.settings, session.client,
+            local_checker=local_skip_decision, limiter=session.limiter,
+            initial_cache_warning=warning,
         )
-        return True
-
-    def rename_now():
-        if busy:
-            return
-        if not items:
-            messagebox.showinfo("没有视频", "请先选择文件夹并扫描视频")
-            return
-        _refresh_normalization(items)
-        for i, item in enumerate(items):
-            video_tree.set(str(i), "normalized", normalized_text(item))
-            video_tree.set(str(i), "rename_status", item.normalize_status)
-        targets = [item for item in items if item.can_rename]
-        if not targets:
-            status_var.set(f"没有可安全重命名的视频；{len(items)} 个视频保持原样")
-            messagebox.showinfo("没有可重命名的视频", "当前没有可安全重命名的视频。请查看“处理状态”列中的“冲突”或“需要手动处理”提示。")
-            return
-        lines = [f"{display_name(item)}  →  {item.normalized.name if item.normalized else '?'}" for item in targets]
-        preview = "\n".join(lines[:12])
-        if len(lines) > 12:
-            preview += f"\n……另有 {len(lines) - 12} 个"
-        message = (
-            f"将重命名 {len(targets)} 个视频：\n\n{preview}\n\n"
-            "安全说明：\n"
-            "• 只重命名“可重命名”的视频，不覆盖任何已有文件\n"
-            "• 目标冲突或无法识别番号的视频保持不变\n"
-            "• 只改视频文件名，不改动、不删除、不重命名已有 .srt 字幕\n\n"
-            "确认执行重命名吗？"
+        planned = scheduler.plan(items, force_scope="all" if force else "none")
+        labels = format_search_stats(planned)
+        print(f"搜索计划 | {labels['scan']}")
+        print(f"分类统计 | {labels['cache_details']}")
+        scheduler.run()
+        stats = scheduler.snapshot()
+        labels = format_search_stats(stats)
+        print(
+            f"搜索结束 | 已完成 {stats.completed}/{stats.network_tasks_total} 个番号；"
+            f"找到 {stats.found}，未找到 {stats.not_found}，失败 {stats.failed}，已取消 {stats.cancelled}；"
+            f"耗时 {format_duration(stats.elapsed_seconds)}"
         )
-        if not messagebox.askyesno("确认重命名", message, icon="warning", default=messagebox.NO):
-            status_var.set("已取消重命名，没有文件被修改")
-            return
-        succeeded = 0
-        failed: list[Item] = []
-        failure_notes: dict[str, str] = {}
-        for item in targets:
-            if rename_video(item):
-                succeeded += 1
-            else:
-                failed.append(item)
-                failure_notes[_path_key(item.video)] = item.normalize_status
-        failure_details = [f"{item.video.name}（{item.normalize_status}）" for item in failed]
-        refreshed = scan()
-        if refreshed:
-            for i, item in enumerate(items):
-                note = failure_notes.get(_path_key(item.video))
-                if note:
-                    item.normalize_status = note
-                    video_tree.set(str(i), "rename_status", note)
-        if failed:
-            detail = "；".join(failure_details[:5])
-            if len(failure_details) > 5:
-                detail += f"；……另有 {len(failure_details) - 5} 个"
-            summary = f"重命名结束：成功 {succeeded} 个，失败 {len(failed)} 个。{detail}"
-            status_var.set(summary)
-            if refreshed:
-                messagebox.showwarning("部分重命名失败", summary + "\n\n失败项保留原文件名，可查看列表或重试。")
-        else:
-            status_var.set(
-                f"已重命名 {succeeded} 个视频并刷新列表。接下来可点“批量搜索”；"
-                "已有同名 .srt 或带 -C/-UC 的视频会自动跳过。"
-            )
-
-    def search_all():
-        if busy:
-            return
-        if not items:
-            scan()
-        if not items:
-            return
-        set_busy(True)
-
-        def worker():
-            try:
-                for i, item in enumerate(items):
-                    if not skip_unneeded(item):
-                        events.put(("progress", f"正在搜索 {i + 1}/{len(items)}：{item.code}"))
-                        try:
-                            find_for_item(item)
-                        except Exception as exc:
-                            item.status = "搜索失败"
-                            item.error = str(exc)
-                    events.put(("search", i, item.status))
-                    time.sleep(0.3)
-            finally:
-                events.put(("done",))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def download_items(all_found: bool):
-        if busy:
-            return
-        targets = [i for i, item in enumerate(items) if item.candidates] if all_found else ([int(video_tree.selection()[0])] if video_tree.selection() else [])
-        for i in targets:
-            if skip_unneeded(items[i]):
-                video_tree.set(str(i), "status", items[i].status)
-        targets = [i for i in targets if items[i].candidates]
-        if not targets:
-            messagebox.showinfo("没有待下载字幕", "请先搜索并选择有候选字幕、且尚无同名字幕的视频")
-            return
-        selected_video = video_tree.selection()
-        selected_candidate = candidate_tree.selection()
-        choices = [(i, items[i].candidates[int(selected_candidate[0])] if not all_found and selected_video == (str(i),) and selected_candidate else items[i].candidates[0]) for i in targets]
-        set_busy(True)
-
-        def worker():
-            try:
-                for count, (i, candidate) in enumerate(choices, 1):
-                    item = items[i]
-                    events.put(("progress", f"正在下载 {count}/{len(choices)}：{item.code}"))
+        if stats.cache_warning:
+            print(f"提示：{stats.cache_warning}")
+        for item in items:
+            print(f"{item.code or '未识别'} | {item.query_mode} | {item.video.name} | {item.status}")
+            if item.error:
+                print(f"  错误：{item.error}")
+            for candidate in item.candidates:
+                print(f"  {candidate.title} | {candidate.page_url}")
+            if auto_download and item.candidates and not skip_unneeded(item):
+                candidate = item.candidates[0]
+                for attempt in range(2):
                     try:
-                        path = download(item, candidate)
+                        path = download(
+                            item, candidate,
+                            fetcher=lambda url: session.client.fetch_for_download(url, lambda: False),
+                        )
+                    except ResourceGoneError:
+                        if attempt == 0:
+                            print(f"  下载地址已失效，重新查询 {item.code} …")
+                            outcome, _ = refresh_candidates_for_download(item, session, items)
+                            if outcome is not None and outcome.status in (
+                                OUTCOME_FOUND, OUTCOME_PARTIAL
+                            ):
+                                matched = find_refreshed_candidate(candidate, item.candidates)
+                                if matched is not None:
+                                    candidate = matched
+                                    continue
+                            print("  下载失败：原候选已失效，重新搜索后未找到同一候选")
+                        else:
+                            print("  下载失败：字幕下载地址已失效")
+                        break
+                    except (OSError, HTTPException, RuntimeError) as exc:
+                        print(f"  下载失败：{exc}")
+                        break
+                    else:
                         item.status = "已下载 " + path.name
-                    except Exception as exc:
-                        item.status = "下载失败：" + str(exc)
-                    events.put(("download", i, item.status))
-                    time.sleep(0.3)
-            finally:
-                events.put(("done",))
+                        print(f"  已保存：{path}")
+                        break
+    finally:
+        session.close()
 
-        threading.Thread(target=worker, daemon=True).start()
 
-    scan_btn = ttk.Button(controls, text="扫描视频", command=scan)
-    scan_btn.pack(side="left")
-    rename_btn = ttk.Button(controls, text="执行重命名", command=rename_now)
-    rename_btn.pack(side="left", padx=8)
-    search_btn = ttk.Button(controls, text="批量搜索", command=search_all)
-    search_btn.pack(side="left")
-    download_btn = ttk.Button(controls, text="下载选中字幕", command=lambda: download_items(False))
-    download_btn.pack(side="left", padx=8)
-    all_btn = ttk.Button(controls, text="下载全部最佳候选", command=lambda: download_items(True))
-    all_btn.pack(side="left")
+def run_gui(data_dir: Path | str | None = None):
+    """Launch the native PySide6 Studio workspace.
 
-    def process_events():
-        try:
-            while True:
-                event = events.get_nowait()
-                if event[0] == "done":
-                    set_busy(False)
-                    status_var.set("操作完成")
-                elif event[0] == "progress":
-                    status_var.set(event[1])
-                else:
-                    _, i, message = event
-                    video_tree.set(str(i), "status", message)
-                    status_var.set(f"{items[i].code or '未识别'}：{message}")
-                    if video_tree.selection() == (str(i),):
-                        refresh_candidates()
-        except queue.Empty:
-            pass
-        root.after(150, process_events)
+    The Tk interface from v1.2.x has been retired.  Command-line and GUI entry
+    points still share this module's naming, download, cache, limiter and
+    scheduler implementations.  ``data_dir`` is kept as an injectable test and
+    portable-use seam, just like before the migration.
+    """
 
-    root.after(150, process_events)
-    root.mainloop()
+    from ui.app import run_gui as run_studio_gui
+
+    return run_studio_gui(data_dir)
 
 
 if __name__ == "__main__":
@@ -904,10 +1399,11 @@ if __name__ == "__main__":
     parser.add_argument("folder", nargs="?", type=Path, help="视频文件夹；不填写则打开图形界面")
     parser.add_argument("--recursive", action="store_true", help="扫描子文件夹")
     parser.add_argument("--download", action="store_true", help="自动下载每个视频的最佳候选")
+    parser.add_argument("--force", action="store_true", help="忽略已有搜索缓存（仍跳过本地已有字幕及无法识别项）")
     args = parser.parse_args()
     if args.folder:
         if not args.folder.is_dir():
             parser.error("文件夹不存在")
-        run_cli(args.folder, args.recursive, args.download)
+        run_cli(args.folder, args.recursive, args.download, force=args.force)
     else:
         run_gui()

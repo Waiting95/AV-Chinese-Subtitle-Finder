@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="1024" height="1024">
+  <title>SubtitleFinder A1</title>
+  <defs>
+    <linearGradient id="iris" x1="0%" y1="0%" x2="90%" y2="100%">
+      <stop stop-color="#635AFF"/>
+      <stop offset="1" stop-color="#5144FA"/>
+    </linearGradient>
+  </defs>
+  <path d="M176 176 L231 231" fill="none" stroke="#5246FA" stroke-width="28" stroke-linecap="round"/>
+  <circle cx="109" cy="109" r="90" fill="#10111A" stroke="url(#iris)" stroke-width="21"/>
+  <g fill="#FFFFFF" transform="translate(46 0) skewX(-23)">
+    <rect x="61" y="82" width="93" height="21" rx="6"/><rect x="92" y="115" width="76" height="21" rx="6"/>
+  </g>
+</svg>

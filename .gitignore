@@ -1,7 +1,12 @@
 __pycache__/
 *.py[cod]
 .venv/
+.wheels/
 build/
 dist/
-*.spec
 *.part
+
+evidence/
+V*_RELEASE_REPORT.md
+*.db*
+resources/branding/*.zip

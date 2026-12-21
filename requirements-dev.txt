@@ -1,0 +1,3 @@
+-r requirements.txt
+# Windows one-file packaging and PE version-resource support
+pyinstaller==6.22.3

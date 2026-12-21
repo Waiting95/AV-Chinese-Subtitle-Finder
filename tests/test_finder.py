@@ -2,8 +2,6 @@ import errno
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import tkinter as tk
-from tkinter import ttk
 import unittest
 from unittest.mock import patch
 
@@ -137,26 +135,28 @@ class SubtitleTests(unittest.TestCase):
         other = self.folder / "other"
         other.mkdir()
         (other / "DEMO-456.mp4").touch()
-        def interact(root):
-            def descendants(widget):
-                for child in widget.winfo_children():
-                    yield child
-                    yield from descendants(child)
-            controls = list(descendants(root))
-            choose = next(w for w in controls if isinstance(w, ttk.Button) and w["text"] == "选择文件夹")
-            table = next(w for w in controls if isinstance(w, ttk.Treeview))
-            entry = next(w for w in controls if isinstance(w, ttk.Entry))
-            try:
-                for expected in ["DEMO-123", "DEMO-456"]:
-                    choose.invoke()
-                    self.assertEqual(table.get_children(), ("0",))
-                    self.assertEqual(table.set("0", "code"), expected)
-                entry.delete(0, "end")
-                self.assertFalse(table.get_children())
-            finally:
-                root.destroy()
-        with patch("tkinter.filedialog.askdirectory", side_effect=[str(self.folder), str(other)]), patch.object(tk.Tk, "mainloop", interact):
-            app.run_gui()
+        from qt_helpers import close_window, make_window, wait_idle
+        from unittest.mock import patch as _patch
+        from PySide6.QtWidgets import QMessageBox
+        w = make_window(self.folder / "data", ui_path=self.folder / "data" / "ui.ini")
+        self.addCleanup(close_window, w)
+        try:
+            with _patch("ui.main_window.QFileDialog.getExistingDirectory", side_effect=[str(self.folder), str(other)]):
+                w.choose_folder()
+                self.assertTrue(wait_idle(w))
+                self.assertEqual([i.code for i in w.model.items], ["DEMO-123"])
+                w.choose_folder()
+                self.assertTrue(wait_idle(w))
+                self.assertEqual([i.code for i in w.model.items], ["DEMO-456"])
+            with _patch.object(QMessageBox, "warning", return_value=QMessageBox.StandardButton.Ok) as warning:
+                w.pathbar.folder_edit.setText("")
+                self.assertFalse(w.scan())
+                self.assertEqual(warning.call_count, 1)
+            # Existing rows stay until a valid new scan succeeds; editing the
+            # folder field no longer wipes the visible data by accident.
+            self.assertEqual([i.code for i in w.model.items], ["DEMO-456"])
+        finally:
+            close_window(w)
 
 
 class NormalizationTests(unittest.TestCase):
@@ -182,8 +182,10 @@ class NormalizationTests(unittest.TestCase):
             "WWW.98T.LA@MEYD-911_restored.mp4": "MEYD-911-U.mp4",
             "489155.com@SNOS-419-UC.mp4": "SNOS-419-UC.mp4",
             "JUR-928.mp4": "JUR-928.mp4",
-            "JUR-819-UC（强逼儿媳）.mp4": "JUR-819-UC.mp4",
-            "JUR-819-UC(说明).mp4": "JUR-819-UC.mp4",
+            # Trailing bracketed remarks are now preserved; an otherwise
+            # canonical name with a remark is already normalized.
+            "JUR-819-UC（强逼儿媳）.mp4": "JUR-819-UC（强逼儿媳）.mp4",
+            "JUR-819-UC(说明).mp4": "JUR-819-UC(说明).mp4",
         }
         for original, expected in cases.items():
             with self.subTest(original=original):
@@ -219,11 +221,132 @@ class NormalizationTests(unittest.TestCase):
                 # Applying the rule again must leave the canonical name untouched.
                 self.assertEqual(app.normalize_video_name(normalized), normalized)
 
+    def test_restored_wm_tail_maps_to_u_ltx(self):
+        cases = {
+            "JUR-928_restored_wm.mp4": "JUR-928-U-LTX.mp4",
+            "JUR-928-restored_wm.mp4": "JUR-928-U-LTX.mp4",
+            "4k688.com@JUR-928-restored_wm.mp4": "JUR-928-U-LTX.mp4",
+            "JUR-928_restored_wm（说明）.mp4": "JUR-928-U-LTX（说明）.mp4",
+            "JUR-928_restored_wm_LTX.mp4": "JUR-928-U-LTX.mp4",
+            "JUR-928_U-restored_wm.mp4": "JUR-928-U-LTX.mp4",
+            "JUR-928_restored_wm_C.mp4": "JUR-928-U-LTX-C.mp4",
+            "JUR-928_restored_wm_UC.mp4": "JUR-928-UC-LTX.mp4",
+            "JUR-928_RESTORED_WM.MKV": "JUR-928-U-LTX.MKV",
+        }
+        for original, expected in cases.items():
+            with self.subTest(original=original):
+                normalized = app.normalize_video_name(Path(original))
+                self.assertIsNotNone(normalized)
+                self.assertEqual(normalized.name, expected)
+                self.assertEqual(app.normalize_video_name(normalized), normalized)
+        # Only the exact independent restored_wm token is LTX-equivalent;
+        # other restored names keep their original plain -U behavior.
+        self.assertEqual(app.normalize_video_name(Path("JUR-928_restored_wmx.mp4")).name, "JUR-928-U.mp4")
+        self.assertEqual(app.normalize_video_name(Path("JUR-928_restored_wm2.mp4")).name, "JUR-928-U.mp4")
+        self.assertEqual(app.normalize_video_name(Path("JUR-928_unrestored_wm.mp4")).name, "JUR-928.mp4")
+
+    def test_restored_wm_rename_rescan_and_srt_name(self):
+        original = self.make_video("JUR-928_restored_wm.mp4", b"restored watermark release")
+        items = app.scan_folder(self.folder)
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual(item.normalized.name, "JUR-928-U-LTX.mp4")
+        self.assertEqual(item.normalize_status, app.NORMALIZE_RENAMEABLE)
+        self.assertTrue(item.can_rename)
+        self.assertEqual(app.rename_videos(items), (1, []))
+        renamed = self.folder / "JUR-928-U-LTX.mp4"
+        self.assertFalse(original.exists())
+        self.assertEqual(renamed.read_bytes(), b"restored watermark release")
+        after = app.scan_folder(self.folder)[0]
+        self.assertEqual(after.code, "JUR-928")
+        self.assertEqual(after.video, renamed)
+        self.assertEqual(after.normalize_status, app.NORMALIZE_UNCHANGED)
+        self.assertEqual(after.status, "待搜索")
+        self.assertEqual(app.subtitle_path(after.video).name, "JUR-928-U-LTX.srt")
+
+    def test_trailing_bracketed_notes_are_preserved_and_do_not_add_markers(self):
+        cases = {
+            "SONE-012-U-LTX（替弟弟还债 极品）.mp4": "SONE-012-U-LTX（替弟弟还债 极品）.mp4",
+            "SONE-081-U-LTX（在美女总裁家过夜 极品）.mp4": "SONE-081-U-LTX（在美女总裁家过夜 极品）.mp4",
+            "SSIS-870-U-LTX（完美时期 风俗店）.mp4": "SSIS-870-U-LTX（完美时期 风俗店）.mp4",
+            "JUR-928（备注）.mp4": "JUR-928（备注）.mp4",
+            "JUR-819-UC(说明).mp4": "JUR-819-UC(说明).mp4",
+            "JUR-819-UC【说明】.mp4": "JUR-819-UC【说明】.mp4",
+            "JUR-819-UC[说明].mp4": "JUR-819-UC[说明].mp4",
+            "JUR-928（restored_LTX）.mp4": "JUR-928（restored_LTX）.mp4",
+            "JUR-928（备注-UC）.mp4": "JUR-928（备注-UC）.mp4",
+            "JUR-928 (1080p) [x264].mp4": "JUR-928 (1080p) [x264].mp4",
+            "JUR-928_restored_LTX（说明）.mp4": "JUR-928-U-LTX（说明）.mp4",
+            "JUR-928-LTX（备注1） (备注2).mp4": "JUR-928-U-LTX（备注1） (备注2).mp4",
+            "4k688.com@JUR-928-LTX（替弟弟还债 极品）.mp4": "JUR-928-U-LTX（替弟弟还债 极品）.mp4",
+        }
+        for original, expected in cases.items():
+            with self.subTest(original=original):
+                normalized = app.normalize_video_name(Path(original))
+                self.assertIsNotNone(normalized)
+                self.assertEqual(normalized.name, expected)
+                self.assertEqual(app.normalize_video_name(normalized), normalized)
+        # Marker-looking text inside a trailing remark must not affect the core name.
+        plain_note = app.Item(Path("JUR-928（restored_LTX-UC）.mp4"), "JUR-928")
+        self.assertFalse(app.has_chinese_video_marker(plain_note))
+        self.assertEqual(app.normalize_video_name(plain_note.video).name, plain_note.video.name)
+        # A code-like token that exists only inside the remark is not a code.
+        self.assertIsNone(app.extract_code("未知说明（ABC-123）.mp4"))
+        self.assertIsNone(app.normalize_video_name(Path("未知说明（ABC-123）.mp4")))
+
+    def test_formatted_names_with_trailing_notes_are_not_rename_candidates(self):
+        unchanged = [
+            "SONE-012-U-LTX（替弟弟还债 极品）.mp4",
+            "SONE-081-U-LTX（在美女总裁家过夜 极品）.mp4",
+            "SSIS-870-U-LTX（完美时期 风俗店）.mp4",
+            "JUR-928（备注-UC）.mp4",
+        ]
+        self.make_video(unchanged[0], b"video 1")
+        self.make_video(unchanged[1], b"video 2")
+        self.make_video(unchanged[2], b"video 3")
+        self.make_video(unchanged[3], b"video 4")
+        uc_note = self.make_video("JUR-819-UC（说明）.mp4", b"video 5")
+        items = app.scan_folder(self.folder)
+        self.assertEqual(len(items), 5)
+        by_name = self.by_name(items)
+        for name in unchanged:
+            with self.subTest(name=name):
+                item = by_name[name]
+                self.assertEqual(item.normalized, item.video)
+                self.assertEqual(item.normalize_status, app.NORMALIZE_UNCHANGED)
+                self.assertFalse(item.can_rename)
+                self.assertEqual(item.status, "待搜索")
+        self.assertEqual(by_name[uc_note.name].normalized, uc_note)
+        self.assertEqual(by_name[uc_note.name].normalize_status, app.NORMALIZE_CHINESE)
+        self.assertFalse(by_name[uc_note.name].can_rename)
+        self.assertEqual(by_name[uc_note.name].status, "已跳过：视频标记含中文字幕")
+
+        self.assertEqual(app.rename_videos(items), (0, []))
+        self.assertEqual({path.name for path in self.folder.iterdir()}, set(unchanged) | {uc_note.name})
+
+    def test_unformatted_name_with_note_renames_core_and_keeps_note(self):
+        original = self.make_video("4k688.com@JUR-928-LTX（替弟弟还债 极品）.mp4", b"video data")
+        items = app.scan_folder(self.folder)
+        item = items[0]
+        self.assertEqual(item.normalized.name, "JUR-928-U-LTX（替弟弟还债 极品）.mp4")
+        self.assertEqual(item.normalize_status, app.NORMALIZE_RENAMEABLE)
+        self.assertTrue(item.can_rename)
+        self.assertEqual(app.rename_videos(items), (1, []))
+        renamed = self.folder / "JUR-928-U-LTX（替弟弟还债 极品）.mp4"
+        self.assertFalse(original.exists())
+        self.assertEqual(renamed.read_bytes(), b"video data")
+        after = app.scan_folder(self.folder)[0]
+        self.assertEqual(after.video, renamed)
+        self.assertEqual(after.normalized, renamed)
+        self.assertEqual(after.normalize_status, app.NORMALIZE_UNCHANGED)
+        self.assertEqual(after.status, "待搜索")
+        self.assertEqual(app.subtitle_path(after.video).name, "JUR-928-U-LTX（替弟弟还债 极品）.srt")
+
     def test_uc_with_ltx_keeps_uc_before_ltx_and_never_duplicates_u(self):
         cases = {
-            "EBWH-294-UC-LTX（儿媳被下药）.mkv": "EBWH-294-UC-LTX.mkv",
-            "EBWH-294-UC-LTX（儿媳被下药） .mkv": "EBWH-294-UC-LTX.mkv",
-            "EBWH-294-UC-LTX(说明).mp4": "EBWH-294-UC-LTX.mp4",
+            "EBWH-294-UC-LTX（儿媳被下药）.mkv": "EBWH-294-UC-LTX（儿媳被下药）.mkv",
+            "EBWH-294-UC-LTX（儿媳被下药） .mkv": "EBWH-294-UC-LTX（儿媳被下药） .mkv",
+            "EBWH-294-UC-LTX(说明).mp4": "EBWH-294-UC-LTX(说明).mp4",
             "EBWH-294-UC_LTX.mp4": "EBWH-294-UC-LTX.mp4",
             "EBWH-294-LTX-UC.mp4": "EBWH-294-UC-LTX.mp4",
             "EBWH-294-restored-UC-LTX.mp4": "EBWH-294-UC-LTX.mp4",
@@ -245,24 +368,24 @@ class NormalizationTests(unittest.TestCase):
         legacy = self.make_video("EBWH-295-U-LTX-UC.mp4", b"wrongly normalized by v1.1.0")
         items = app.scan_folder(self.folder)
         preview = self.by_name(items)
-        self.assertEqual(preview[original.name].normalized.name, "EBWH-294-UC-LTX.mkv")
+        # Already canonical core + trailing remark: must not be proposed for rename.
+        self.assertEqual(preview[original.name].normalized, original)
         self.assertEqual(preview[original.name].normalize_status, app.NORMALIZE_CHINESE)
-        self.assertTrue(preview[original.name].can_rename)
+        self.assertFalse(preview[original.name].can_rename)
         self.assertEqual(preview[legacy.name].normalized.name, "EBWH-295-UC-LTX.mp4")
         self.assertTrue(preview[legacy.name].can_rename)
 
         succeeded, failed = app.rename_videos(items)
-        self.assertEqual((succeeded, failed), (2, []))
-        corrected = self.folder / "EBWH-294-UC-LTX.mkv"
+        self.assertEqual((succeeded, failed), (1, []))
         repaired = self.folder / "EBWH-295-UC-LTX.mp4"
-        self.assertFalse(original.exists())
+        self.assertTrue(original.exists())
         self.assertFalse(legacy.exists())
-        self.assertEqual(corrected.read_bytes(), b"original arrangement")
+        self.assertEqual(original.read_bytes(), b"original arrangement")
         self.assertEqual(repaired.read_bytes(), b"wrongly normalized by v1.1.0")
-        self.assertEqual({path.name for path in self.folder.iterdir()}, {corrected.name, repaired.name})
+        self.assertEqual({path.name for path in self.folder.iterdir()}, {original.name, repaired.name})
 
         after = self.by_name(app.scan_folder(self.folder))
-        for name in ("EBWH-294-UC-LTX.mkv", "EBWH-295-UC-LTX.mp4"):
+        for name in (original.name, "EBWH-295-UC-LTX.mp4"):
             with self.subTest(name=name):
                 self.assertEqual(after[name].normalize_status, app.NORMALIZE_CHINESE)
                 self.assertEqual(after[name].status, "已跳过：视频标记含中文字幕")
@@ -385,9 +508,10 @@ class NormalizationTests(unittest.TestCase):
         self.assertEqual(preview[top.name].normalized.name, "JUR-928-U-LTX.mp4")
         self.assertEqual(preview[top.name].normalize_status, app.NORMALIZE_RENAMEABLE)
         self.assertTrue(preview[top.name].can_rename)
-        self.assertEqual(preview[annotated_uc.name].normalized.name, "JUR-819-UC.mp4")
+        self.assertEqual(preview[annotated_uc.name].normalized, annotated_uc)
         self.assertEqual(preview[annotated_uc.name].normalize_status, app.NORMALIZE_CHINESE)
-        self.assertTrue(preview[annotated_uc.name].can_rename)
+        self.assertFalse(preview[annotated_uc.name].can_rename)
+        self.assertEqual(preview[annotated_uc.name].status, "已跳过：视频标记含中文字幕")
         self.assertEqual(preview[nested.name].normalized.name, "NDR-010-U-LTX.mkv")
         self.assertEqual(preview[restored.name].normalized.name, "MEYD-911-U.mov")
         self.assertEqual(preview[plain.name].normalized, plain)
@@ -400,21 +524,21 @@ class NormalizationTests(unittest.TestCase):
         self.assertEqual(preview[unknown.name].normalize_status, app.NORMALIZE_MANUAL)
 
         succeeded, failed = app.rename_videos(items)
-        self.assertEqual((succeeded, failed), (4, []))
+        self.assertEqual((succeeded, failed), (3, []))
         new_top = self.folder / "JUR-928-U-LTX.mp4"
-        new_uc = self.folder / "JUR-819-UC.mp4"
         new_nested = self.folder / "子目录" / "NDR-010-U-LTX.mkv"
         new_restored = self.folder / "子目录" / "MEYD-911-U.mov"
         for old, new, data in (
             (top, new_top, b"ltx video"),
-            (annotated_uc, new_uc, b"uc video"),
             (nested, new_nested, b"mkv video"),
             (restored, new_restored, b"mov video"),
         ):
             self.assertFalse(old.exists())
             self.assertEqual(new.read_bytes(), data)
-        for untouched in (plain, existing_uc, unknown):
+        for untouched in (annotated_uc, plain, existing_uc, unknown):
             self.assertTrue(untouched.is_file())
+        self.assertEqual(annotated_uc.read_bytes(), b"uc video")
+        self.assertFalse((self.folder / "JUR-819-UC.mp4").exists())
 
         refreshed = app.scan_folder(self.folder, recursive=True)
         after = self.by_name(refreshed)
@@ -422,9 +546,10 @@ class NormalizationTests(unittest.TestCase):
         self.assertEqual(after[new_top.name].code, "JUR-928")
         self.assertEqual(after[new_top.name].normalize_status, app.NORMALIZE_UNCHANGED)
         self.assertEqual(after[new_top.name].status, "待搜索")
-        self.assertEqual(after[new_uc.name].code, "JUR-819")
-        self.assertEqual(after[new_uc.name].normalize_status, app.NORMALIZE_CHINESE)
-        self.assertEqual(after[new_uc.name].status, "已跳过：视频标记含中文字幕")
+        self.assertEqual(after[annotated_uc.name].code, "JUR-819")
+        self.assertEqual(after[annotated_uc.name].normalized, annotated_uc)
+        self.assertEqual(after[annotated_uc.name].normalize_status, app.NORMALIZE_CHINESE)
+        self.assertEqual(after[annotated_uc.name].status, "已跳过：视频标记含中文字幕")
         self.assertEqual(after[new_nested.name].code, "NDR-010")
         self.assertEqual(after[new_nested.name].normalize_status, app.NORMALIZE_UNCHANGED)
         self.assertEqual(after[new_restored.name].code, "MEYD-911")
@@ -511,127 +636,55 @@ class NormalizationTests(unittest.TestCase):
         renameable = self.make_video("4k688.com@JUR-928-LTX.mp4", b"ltx")
         annotated = self.make_video("JUR-819-UC（说明）.mp4", b"uc")
         conflict_source = self.make_video("WWW.98T.LA@MEYD-911_restored.mp4", b"incoming")
-        existing = self.make_video("MEYD-911-U.mp4", b"keep")
+        self.make_video("MEYD-911-U.mp4", b"keep")
         unknown = self.make_video("未知文件名.mp4", b"mystery")
-
-        def interact(root):
-            def descendants(widget):
-                for child in widget.winfo_children():
-                    yield child
-                    yield from descendants(child)
-
-            controls = list(descendants(root))
-            choose = next(w for w in controls if isinstance(w, ttk.Button) and w["text"] == "选择文件夹")
-            rename = next(w for w in controls if isinstance(w, ttk.Button) and w["text"] == "执行重命名")
-            table = next(w for w in controls if isinstance(w, ttk.Treeview))
-
-            def rows():
-                return {table.set(iid, "video"): iid for iid in table.get_children()}
-
-            def values(original):
-                iid = rows()[original]
-                return {column: table.set(iid, column) for column in ("code", "video", "normalized", "rename_status", "status")}
-
-            try:
-                choose.invoke()
-                self.assertEqual(len(rows()), 5)
-                row = values("4k688.com@JUR-928-LTX.mp4")
-                self.assertEqual(row["code"], "JUR-928")
-                self.assertEqual(row["normalized"], "JUR-928-U-LTX.mp4")
-                self.assertEqual(row["rename_status"], app.NORMALIZE_RENAMEABLE)
-                self.assertEqual(row["status"], "待搜索")
-                row = values("JUR-819-UC（说明）.mp4")
-                self.assertEqual(row["normalized"], "JUR-819-UC.mp4")
-                self.assertEqual(row["rename_status"], app.NORMALIZE_CHINESE)
-                row = values("WWW.98T.LA@MEYD-911_restored.mp4")
-                self.assertEqual(row["normalized"], "MEYD-911-U.mp4")
-                self.assertEqual(row["rename_status"], app.NORMALIZE_TARGET_EXISTS)
-                row = values("未知文件名.mp4")
-                self.assertEqual(row["code"], "未识别")
-                self.assertEqual(row["normalized"], "未识别")
-                self.assertEqual(row["rename_status"], app.NORMALIZE_MANUAL)
-
-                # First confirmation is declined: nothing may move.
-                rename.invoke()
-                self.assertTrue(renameable.exists())
-                self.assertTrue(annotated.exists())
-                self.assertFalse((self.folder / "JUR-928-U-LTX.mp4").exists())
-
-                # Second confirmation is accepted: safe rows are renamed and list refreshed.
-                rename.invoke()
-                self.assertFalse(renameable.exists())
-                self.assertTrue((self.folder / "JUR-928-U-LTX.mp4").is_file())
-                self.assertFalse(annotated.exists())
-                self.assertTrue((self.folder / "JUR-819-UC.mp4").is_file())
-                self.assertTrue(conflict_source.is_file())
-                self.assertEqual(existing.read_bytes(), b"keep")
-                self.assertTrue(unknown.is_file())
-
-                updated = rows()
-                self.assertIn("JUR-928-U-LTX.mp4", updated)
-                self.assertIn("JUR-819-UC.mp4", updated)
-                self.assertNotIn("4k688.com@JUR-928-LTX.mp4", updated)
-                row = values("JUR-928-U-LTX.mp4")
-                self.assertEqual(row["normalized"], "JUR-928-U-LTX.mp4")
-                self.assertEqual(row["rename_status"], app.NORMALIZE_UNCHANGED)
-                self.assertEqual(row["status"], "待搜索")
-                row = values("JUR-819-UC.mp4")
-                self.assertEqual(row["rename_status"], app.NORMALIZE_CHINESE)
-                self.assertEqual(row["status"], "已跳过：视频标记含中文字幕")
-                row = values("WWW.98T.LA@MEYD-911_restored.mp4")
-                self.assertEqual(row["rename_status"], app.NORMALIZE_TARGET_EXISTS)
-                row = values("未知文件名.mp4")
-                self.assertEqual(row["rename_status"], app.NORMALIZE_MANUAL)
-            finally:
-                root.destroy()
-
-        with patch("tkinter.filedialog.askdirectory", return_value=str(self.folder)), \
-                patch("tkinter.messagebox.askyesno", side_effect=[False, True]) as confirm, \
-                patch.object(tk.Tk, "mainloop", interact):
-            app.run_gui()
-        self.assertEqual(confirm.call_count, 2)
-        preview = confirm.call_args_list[0].args[1]
-        self.assertIn("4k688.com@JUR-928-LTX.mp4  →  JUR-928-U-LTX.mp4", preview)
-        self.assertIn("不覆盖任何已有文件", preview)
-        self.assertIn("不改动、不删除、不重命名已有 .srt 字幕", preview)
+        from qt_helpers import by_original, close_window, make_window, qwait, scan_through_ui, wait_idle, wait_until
+        w = make_window(self.folder / "data", ui_path=self.folder / "data" / "ui.ini")
+        self.addCleanup(close_window, w)
+        self.assertTrue(scan_through_ui(w, self.folder)); wait_idle(w)
+        rows = by_original(w)
+        self.assertEqual(rows["4k688.com@JUR-928-LTX.mp4"].code, "JUR-928")
+        self.assertEqual(rows["4k688.com@JUR-928-LTX.mp4"].normalize_status, app.NORMALIZE_RENAMEABLE)
+        self.assertEqual(rows["JUR-819-UC（说明）.mp4"].normalize_status, app.NORMALIZE_CHINESE)
+        self.assertEqual(rows["WWW.98T.LA@MEYD-911_restored.mp4"].normalize_status, app.NORMALIZE_TARGET_EXISTS)
+        self.assertEqual(rows["未知文件名.mp4"].normalize_status, app.NORMALIZE_MANUAL)
+        w._on_rename_requested("all"); dlg = w._rename_dialog; qwait(50)
+        self.assertIsNotNone(dlg)
+        self.assertTrue(dlg._cancel.isDefault())
+        self.assertEqual(len(dlg.targets), 1)
+        self.assertEqual(dlg.targets[0].video.name, "4k688.com@JUR-928-LTX.mp4")
+        dlg.reject(); qwait(50)
+        self.assertTrue(renameable.exists()); self.assertFalse((self.folder / "JUR-928-U-LTX.mp4").exists())
+        w._on_rename_requested("all"); dlg = w._rename_dialog; qwait(30); dlg.accept()
+        self.assertTrue(wait_until(lambda: not w.busy and w._pending_rename_summary is None, timeout=15))
+        wait_idle(w)
+        self.assertFalse(renameable.exists()); self.assertTrue((self.folder / "JUR-928-U-LTX.mp4").is_file())
+        self.assertTrue(annotated.exists()); self.assertFalse((self.folder / "JUR-819-UC.mp4").exists())
+        self.assertTrue(conflict_source.is_file()); self.assertTrue(unknown.is_file())
+        rows = {i.video.name: i for i in w.model.items}
+        self.assertIn("JUR-928-U-LTX.mp4", rows)
+        self.assertEqual(rows["JUR-928-U-LTX.mp4"].normalize_status, app.NORMALIZE_UNCHANGED)
+        self.assertEqual(rows["JUR-819-UC（说明）.mp4"].normalize_status, app.NORMALIZE_CHINESE)
+        self.assertEqual(rows["WWW.98T.LA@MEYD-911_restored.mp4"].normalize_status, app.NORMALIZE_TARGET_EXISTS)
+        self.assertEqual(rows["未知文件名.mp4"].normalize_status, app.NORMALIZE_MANUAL)
+        self.assertIn("已重命名 1 个视频", w.toast._text.text())
 
     def test_gui_failure_does_not_claim_success(self):
         source = self.make_video("4k688.com@JUR-928-LTX.mp4", b"video data")
         target = self.folder / "JUR-928-U-LTX.mp4"
-
-        def interact(root):
-            def descendants(widget):
-                for child in widget.winfo_children():
-                    yield child
-                    yield from descendants(child)
-
-            controls = list(descendants(root))
-            choose = next(w for w in controls if isinstance(w, ttk.Button) and w["text"] == "选择文件夹")
-            rename = next(w for w in controls if isinstance(w, ttk.Button) and w["text"] == "执行重命名")
-            table = next(w for w in controls if isinstance(w, ttk.Treeview))
-            try:
-                choose.invoke()
-                with patch.object(app, "_rename_no_overwrite", side_effect=PermissionError(13, "拒绝访问")):
-                    rename.invoke()
-                self.assertEqual(table.get_children(), ("0",))
-                self.assertEqual(table.set("0", "video"), source.name)
-                self.assertEqual(table.set("0", "normalized"), target.name)
-                self.assertTrue(table.set("0", "rename_status").startswith(app.NORMALIZE_FAILED_PREFIX))
-                self.assertIn("拒绝访问", table.set("0", "rename_status"))
-                self.assertTrue(source.is_file())
-                self.assertFalse(target.exists())
-                labels = [w for w in controls if isinstance(w, ttk.Label) and str(w.cget("textvariable"))]
-                status_texts = [str(root.getvar(str(w.cget("textvariable")))) for w in labels]
-                self.assertTrue(any("成功 0 个，失败 1 个" in text for text in status_texts))
-            finally:
-                root.destroy()
-
-        with patch("tkinter.filedialog.askdirectory", return_value=str(self.folder)), \
-                patch("tkinter.messagebox.askyesno", return_value=True), \
-                patch("tkinter.messagebox.showwarning") as warning, \
-                patch.object(tk.Tk, "mainloop", interact):
-            app.run_gui()
-        self.assertEqual(warning.call_count, 1)
-        self.assertEqual(warning.call_args.args[0], "部分重命名失败")
-        self.assertIn("成功 0 个，失败 1 个", warning.call_args.args[1])
-        self.assertIn("拒绝访问", warning.call_args.args[1])
+        from qt_helpers import close_window, make_window, qwait, scan_through_ui, wait_idle, wait_until
+        from unittest.mock import patch as _patch
+        w = make_window(self.folder / "data", ui_path=self.folder / "data" / "ui.ini")
+        self.addCleanup(close_window, w)
+        self.assertTrue(scan_through_ui(w, self.folder)); wait_idle(w)
+        with _patch.object(app, "_rename_no_overwrite", side_effect=PermissionError(13, "拒绝访问")):
+            w._on_rename_requested("all"); dlg = w._rename_dialog; qwait(30); dlg.accept()
+            self.assertTrue(wait_until(lambda: not w.busy and w._pending_rename_summary is None, timeout=15))
+            wait_idle(w)
+        self.assertTrue(source.is_file()); self.assertFalse(target.exists())
+        item = w.model.items[0]
+        self.assertTrue(item.normalize_status.startswith(app.NORMALIZE_FAILED_PREFIX))
+        self.assertIn("拒绝访问", item.normalize_status)
+        self.assertTrue(item.can_rename)  # a fresh scan can safely retry the failed rename
+        self.assertIn("成功 0 个，失败 1 个", w.toast._text.text())
+        self.assertIn("拒绝访问", w.toast._text.text())

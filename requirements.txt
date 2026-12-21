@@ -1,0 +1,2 @@
+# SubtitleFinder v2.0.1 runtime dependencies (Python 3.12, Windows x64)
+PySide6-Essentials==6.12.1
