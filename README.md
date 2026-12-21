@@ -2,7 +2,7 @@
 
 整理视频文件名，按番号批量搜索中文字幕，下载后直接用 PotPlayer 等播放器加载同名字幕。
 
-**[下载 v2.0.1 · Windows x64 免安装版](https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/download/v2.0.1/SubtitleFinder-v2.0.1.exe)**　·　[发布说明与 SHA-256](https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/tag/v2.0.1)　·　[使用指南](使用说明.txt)　·　[更新日志](更新日志.md)
+[官方网站](https://waiting95.github.io/AV-Chinese-Subtitle-Finder/)　·　**[下载 v2.0.1 · Windows x64 免安装版](https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/download/v2.0.1/SubtitleFinder-v2.0.1.exe)**　·　[发布说明与 SHA-256](https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/tag/v2.0.1)　·　[使用指南](使用说明.txt)　·　[更新日志](更新日志.md)
 
 ![Studio 深色工作台](screenshots/v2.0.1/v2-dark.png)
 
