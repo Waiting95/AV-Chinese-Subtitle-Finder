@@ -648,14 +648,18 @@ class NormalizationTests(unittest.TestCase):
         self.assertEqual(rows["JUR-819-UC（说明）.mp4"].normalize_status, app.NORMALIZE_CHINESE)
         self.assertEqual(rows["WWW.98T.LA@MEYD-911_restored.mp4"].normalize_status, app.NORMALIZE_TARGET_EXISTS)
         self.assertEqual(rows["未知文件名.mp4"].normalize_status, app.NORMALIZE_MANUAL)
-        w._on_rename_requested("all"); dlg = w._rename_dialog; qwait(50)
+        w._on_rename_requested("all"); dlg = w._rename_dialog
+        self.assertTrue(wait_until(lambda: dlg.plan is not None and not dlg._computing, 5))
+        qwait(30)
         self.assertIsNotNone(dlg)
         self.assertTrue(dlg._cancel.isDefault())
         self.assertEqual(len(dlg.targets), 1)
         self.assertEqual(dlg.targets[0].video.name, "4k688.com@JUR-928-LTX.mp4")
         dlg.reject(); qwait(50)
         self.assertTrue(renameable.exists()); self.assertFalse((self.folder / "JUR-928-U-LTX.mp4").exists())
-        w._on_rename_requested("all"); dlg = w._rename_dialog; qwait(30); dlg.accept()
+        w._on_rename_requested("all"); dlg = w._rename_dialog
+        self.assertTrue(wait_until(lambda: dlg.plan is not None and not dlg._computing, 5))
+        dlg.accept()
         self.assertTrue(wait_until(lambda: not w.busy and w._pending_rename_summary is None, timeout=15))
         wait_idle(w)
         self.assertFalse(renameable.exists()); self.assertTrue((self.folder / "JUR-928-U-LTX.mp4").is_file())
@@ -678,7 +682,9 @@ class NormalizationTests(unittest.TestCase):
         self.addCleanup(close_window, w)
         self.assertTrue(scan_through_ui(w, self.folder)); wait_idle(w)
         with _patch.object(app, "_rename_no_overwrite", side_effect=PermissionError(13, "拒绝访问")):
-            w._on_rename_requested("all"); dlg = w._rename_dialog; qwait(30); dlg.accept()
+            w._on_rename_requested("all"); dlg = w._rename_dialog
+            self.assertTrue(wait_until(lambda: dlg.plan is not None and not dlg._computing, 5))
+            dlg.accept()
             self.assertTrue(wait_until(lambda: not w.busy and w._pending_rename_summary is None, timeout=15))
             wait_idle(w)
         self.assertTrue(source.is_file()); self.assertFalse(target.exists())

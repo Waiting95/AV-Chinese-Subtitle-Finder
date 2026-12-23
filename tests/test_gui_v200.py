@@ -76,7 +76,7 @@ class StudioGuiTests(unittest.TestCase):
 
     def test_startup_defaults_and_widget_tree(self):
         w = self.window()
-        self.assertEqual(w.windowTitle(), "SubtitleFinder v2.0.1")
+        self.assertEqual(w.windowTitle(), "SubtitleFinder v2.1.0")
         self.assertEqual(w.theme.mode, "dark"); self.assertEqual(w.theme.resolved, "dark")
         self.assertEqual(w.theme.density_key, "standard")
         self.assertEqual(w.theme.density.font_px, 14)
@@ -85,7 +85,7 @@ class StudioGuiTests(unittest.TestCase):
         self.assertFalse(w.busy)
         self.assertEqual(w.sidebar.task.state_label.text(), "未开始")
         self.assertEqual(w.sidebar.task.ring.percent, 0.0)
-        self.assertIn("选择文件夹，开始扫描视频", w.empty_title.text())
+        self.assertIn("添加视频文件", w.empty_title.text())
         self.assertTrue(w.subtitle.isVisible())
         self.assertEqual(w.sidebar.width(), 200)
         self.assertEqual(w.subtitle.width(), 360)
@@ -414,6 +414,8 @@ class StudioGuiTests(unittest.TestCase):
         select_items(w, [by["AAA-001_restored.mp4"]]); qwait(40)
         self.assertEqual(w.toolbar.act_rename_selected.text(), "重命名选中视频（1）")
         w.toolbar.act_rename_selected.trigger(); dlg = w._rename_dialog; qwait(60)
+        self.assertTrue(wait_until(lambda: dlg.plan is not None and not dlg._computing, 5))
+        qwait(20)
         self.assertIsNotNone(dlg); self.assertEqual([i.code for i in dlg.targets], ["AAA-001"])
         self.assertTrue(dlg._cancel.isDefault()); dlg.accept()
         self.assertTrue(wait_until(lambda: not w.busy and w._pending_rename_summary is None, 15)); wait_idle(w)
@@ -424,6 +426,8 @@ class StudioGuiTests(unittest.TestCase):
         self.assertEqual(w.toolbar.act_rename_filtered.text(), "重命名当前筛选结果（1）")
         self.assertIn("含当前未显示", w.toolbar.act_rename_all.text())
         w.toolbar.act_rename_filtered.trigger(); dlg = w._rename_dialog; qwait(60)
+        self.assertTrue(wait_until(lambda: dlg.plan is not None and not dlg._computing, 5))
+        qwait(20)
         self.assertEqual([i.code for i in dlg.targets], ["BBB-002"]); dlg.accept()
         self.assertTrue(wait_until(lambda: not w.busy and w._pending_rename_summary is None, 15)); wait_idle(w)
         self.assertTrue((self.folder / "BBB-002-U.mp4").exists())
@@ -431,8 +435,13 @@ class StudioGuiTests(unittest.TestCase):
         # All-with-filter still previews hidden items and states that explicitly.
         w.toolbar.search_edit.setText("CCC-003"); self.assertTrue(wait_until(lambda: w.proxy.rowCount() == 1, 2))
         w._refresh_derived(force=True)
-        self.assertEqual(w.toolbar.act_rename_all.text(), "重命名全部可处理视频（2）（含当前未显示）")
+        # The editor now accepts every recognized row (including canonical
+        # EEE-005), while the default checked targets remain the two pending
+        # renames CCC-003 and DDD-004.
+        self.assertEqual(w.toolbar.act_rename_all.text(), "重命名全部可处理视频（5）（含当前未显示）")
         w.toolbar.act_rename_all.trigger(); dlg = w._rename_dialog; qwait(60)
+        self.assertTrue(wait_until(lambda: dlg.plan is not None and not dlg._computing, 5))
+        qwait(20)
         self.assertEqual({i.code for i in dlg.targets}, {"CCC-003", "DDD-004"})
         labels = [l.text() for l in dlg.findChildren(QLabel)]
         self.assertTrue(any("包含当前未显示的" in t for t in labels), labels)

@@ -9,15 +9,25 @@ import time
 
 from PySide6.QtCore import QObject, Signal
 
+from file_location import STATUS_FAILED, RevealResult, reveal_in_explorer
+from import_sources import (
+    ImportCancelled, MODE_APPEND, MODE_REPLACE, plan_append_normalization,
+    scan_import, scan_import_sources,
+)
 from search_cache import Candidate
 from search_scheduler import (
     OUTCOME_CANCELLED, OUTCOME_ERROR, OUTCOME_FOUND, OUTCOME_PARTIAL,
     QueryOutcome, SearchScheduler, SearchStats,
 )
 from subtitle_finder import (
-    AccessRestrictedError, RequestCancelled, ResourceGoneError, download,
+    AccessRestrictedError, ErrorPageSubtitle, RequestCancelled, ResourceGoneError, download,
     find_refreshed_candidate, local_skip_decision, refresh_candidates_for_download,
-    rename_video, scan_folder,
+    scan_folder,
+)
+from rename_plan import (
+    OUTCOME_FAILED_RESTORED, OUTCOME_FAILED_UNCHANGED, OUTCOME_MANUAL_REVIEW,
+    OUTCOME_PAUSED, OUTCOME_SUCCESS, FrozenRenamePlan, RenameExecutionReport,
+    execute_frozen_plan, path_key,
 )
 
 
@@ -71,43 +81,163 @@ class ScanWorker(_EmittingWorker):
         self.finished.emit(error)
 
 
-class RenameWorker(_EmittingWorker):
-    progress = Signal(int, int, str)
-    finished = Signal(int, object, bool, str)
+class ImportWorker(QObject):
+    """Resolve and locally scan dragged sources off the UI thread.
 
-    def __init__(self, targets: list, stop_event: threading.Event):
-        super().__init__(targets)
-        self.targets = list(targets)
-        self.stop_event = stop_event
-        self._failed: list[tuple[str, str]] = []
+    The worker never mutates the current item list.  On success MainWindow
+    decides whether to replace or append from the immutable-looking payload;
+    on error/cancel no result is emitted for commit.
+    """
+
+    finished = Signal(object, str, bool)  # ImportResult | None, error, cancelled
+
+    def __init__(self, *, paths=None, sources=None, recursive: bool = False, append: bool = False,
+                 existing_items=None, stop_event: threading.Event | None = None):
+        super().__init__()
+        self.paths = list(paths) if paths is not None else None
+        self.sources = list(sources) if sources is not None else None
+        self.recursive = bool(recursive)
+        self.append = bool(append)
+        self.existing_items = list(existing_items or [])
+        self.stop_event = stop_event or threading.Event()
 
     def run(self) -> None:
-        succeeded = 0
-        cancelled = False
+        result = None
         error = ""
+        cancelled = False
         try:
-            for index, item in enumerate(self.targets, 1):
-                if self.stop_event.is_set():
-                    cancelled = True
-                    break
-                self.progress.emit(index, len(self.targets), item.code or item.video.name)
-                try:
-                    ok = rename_video(item)
-                except Exception as exc:
-                    # rename_video already converts normal OSError; keep the
-                    # whole batch alive for anything unexpected as well.
-                    item.can_rename = False
-                    item.normalize_status = "重命名失败：" + (str(exc) or type(exc).__name__)
-                    ok = False
-                if ok:
-                    succeeded += 1
-                else:
-                    self._failed.append((str(item.video), item.normalize_status))
-                self.mark_dirty(item)
+            if self.paths is not None:
+                result = scan_import(
+                    self.paths, recursive=self.recursive, append=self.append,
+                    existing_items=self.existing_items, stop_event=self.stop_event,
+                )
+            else:
+                result = scan_import_sources(
+                    self.sources or [], append=self.append, existing_items=self.existing_items,
+                    stop_event=self.stop_event,
+                )
+                result.mode = MODE_APPEND if self.append else MODE_REPLACE
+            if self.append and result is not None and result.added > 0 and self.existing_items:
+                result.existing_normalization = plan_append_normalization(
+                    self.existing_items, result.new_items, self.stop_event
+                )
+            if self.stop_event.is_set():
+                cancelled = True
+                result = None
+        except ImportCancelled:
+            cancelled = True
+            result = None
         except Exception as exc:
             error = str(exc) or type(exc).__name__
+            result = None
+        self.finished.emit(result, error, cancelled)
+
+
+class RevealLocationWorker(QObject):
+    """Check/resolve the real path and call the Shell locator off the UI thread."""
+
+    finished = Signal(object)
+
+    def __init__(self, target):
+        super().__init__()
+        self.target = target
+
+    def run(self) -> None:
+        try:
+            result = reveal_in_explorer(self.target)
+        except Exception as exc:
+            result = RevealResult(
+                STATUS_FAILED, "定位文件失败，无法打开所在目录", "error", "alertTriangle",
+                detail=str(exc) or type(exc).__name__,
+            )
+        self.finished.emit(result)
+
+
+class RenameWorker(_EmittingWorker):
+    progress = Signal(int, int, str)
+    finished = Signal(object)
+
+    def __init__(self, plan: FrozenRenamePlan, items: list | None = None,
+                 stop_event: threading.Event | None = None):
+        # RenameWorker receives the exact frozen user plan.  It never receives
+        # the old "targets" list and never recomputes a user-edited filename.
+        items = list(items or [])
+        super().__init__(items)
+        self.plan = plan
+        self.targets = list(plan.tasks)
+        self.stop_event = stop_event or threading.Event()
+        self._items_by_key = {path_key(item.video): item for item in items}
+        self.report: RenameExecutionReport | None = None
+
+    def _apply_outcome(self, outcome) -> None:
+        item = self._items_by_key.get(outcome.key)
+        if item is None:
+            return
+        if outcome.outcome == OUTCOME_SUCCESS:
+            item.video = outcome.target_video
+            item.normalized = outcome.target_video
+            item.can_rename = False
+            from subtitle_finder import (
+                NORMALIZE_CHINESE, NORMALIZE_UNCHANGED, has_chinese_video_marker,
+                skip_unneeded, subtitle_path,
+            )
+            item.normalize_status = (
+                NORMALIZE_CHINESE if has_chinese_video_marker(item) else NORMALIZE_UNCHANGED
+            )
+            # Keep the search-skip state faithful to the real final name.  A
+            # linked SRT is now at the target stem; a missing one is no longer
+            # a local skip reason.  The normal post-rename rescan confirms it.
+            if has_chinese_video_marker(item):
+                item.status = "已跳过：视频标记含中文字幕"
+                item.query_mode = "本地跳过"
+                item.candidates.clear()
+            elif subtitle_path(item.video).is_file():
+                item.status = "已跳过：同名字幕已存在"
+                item.query_mode = "本地跳过"
+                item.candidates.clear()
+            elif (item.status or "").startswith("已跳过"):
+                item.status = "待搜索"
+                item.query_mode = "待搜索"
+                item.candidates.clear()
+            self.mark_dirty(item)
+            return
+        if outcome.outcome in (
+            OUTCOME_FAILED_RESTORED, OUTCOME_FAILED_UNCHANGED, OUTCOME_PAUSED
+        ):
+            if outcome.video_state == "target":
+                item.video = outcome.target_video
+                item.normalized = outcome.target_video
+            item.can_rename = False
+            item.normalize_status = "重命名失败：" + (outcome.reason or "未执行")
+            self.mark_dirty(item)
+            return
+        if outcome.outcome == OUTCOME_MANUAL_REVIEW:
+            if outcome.video_state == "target":
+                item.video = outcome.target_video
+                item.normalized = outcome.target_video
+            item.can_rename = False
+            item.normalize_status = "需要人工检查：" + (outcome.reason or "状态不明")
+            self.mark_dirty(item)
+
+    def run(self) -> None:
+        try:
+            report = execute_frozen_plan(
+                self.plan,
+                stop_event=self.stop_event,
+                progress=lambda index, total, name: self.progress.emit(index, total, name),
+            )
+        except Exception as exc:
+            # _execute_group normally converts failures to explicit outcomes;
+            # this is only a last-resort guard.  Never turn it into success.
+            report = RenameExecutionReport(
+                frozen=self.plan, outcomes=[], cancelled=self.stop_event.is_set(),
+                error=str(exc) or type(exc).__name__,
+            )
+        self.report = report
+        for outcome in report.outcomes:
+            self._apply_outcome(outcome)
         self.flush()
-        self.finished.emit(succeeded, self._failed, cancelled, error)
+        self.finished.emit(report)
 
 
 class SearchWorker(_EmittingWorker):
@@ -190,8 +320,13 @@ class DownloadWorker(_EmittingWorker):
                     continue
                 self.progress.emit(f"正在下载 {count}/{len(self.targets)}：{item.code or item.video.name}", count - 1, len(self.targets))
                 try:
+                    if (item.normalize_status or "").startswith("需要人工检查"):
+                        item.status = "下载失败：改名结果待核实，请核对文件后重新扫描"
+                        failed += 1
+                        self.mark_dirty(item)
+                        continue
                     if not item.video.is_file():
-                        item.status = "下载失败：原视频文件不存在"
+                        item.status = "下载失败：原视频文件不存在，请重新扫描"
                         failed += 1
                         self.mark_dirty(item)
                         continue
@@ -210,9 +345,12 @@ class DownloadWorker(_EmittingWorker):
                             break
                         try:
                             path = download(item, candidate, fetcher=lambda url: self.session.client.fetch_for_download(url, self.stop_event.is_set))
-                        except ResourceGoneError:
+                        except ResourceGoneError as gone:
                             if attempt >= 1:
-                                final_message = "下载失败：字幕下载地址已失效（重新查询后仍无法下载）"
+                                if isinstance(gone, ErrorPageSubtitle):
+                                    final_message = f"下载失败：重查后{gone}，未保存"
+                                else:
+                                    final_message = f"下载失败：字幕下载地址已失效（重新查询后仍返回 {gone.status}），请换候选或稍后再查"
                                 break
                             self.progress.emit(f"{item.code} 的候选下载地址失效，正在重新搜索…", count - 1, len(self.targets))
                             try:

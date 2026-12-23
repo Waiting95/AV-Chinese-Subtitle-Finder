@@ -267,6 +267,12 @@ class ActionCounts:
     renameable_all: int = 0
     renameable_filtered: int = 0
     renameable_selected: int = 0
+    # Entries that may enter the editable rename preview.  Already-canonical,
+    # subtitle-backed and C/UC rows are editable too; ``can_rename`` remains
+    # the narrower "safe automatic rename" predicate used by the table filter.
+    editable_all: int = 0
+    editable_filtered: int = 0
+    editable_selected: int = 0
     downloadable_all: int = 0
     downloadable_filtered: int = 0
     downloadable_selected: int = 0
@@ -280,6 +286,10 @@ def _downloadable(item: Item) -> bool:
     return bool(item.candidates) and not is_downloaded(item) and not is_local_skip(item)
 
 
+def _editable(item: Item) -> bool:
+    return bool(item.code)
+
+
 def action_counts(items: list[Item], selected: list[Item], proxy_rows: list[Item]) -> ActionCounts:
     return ActionCounts(
         all_videos=len(items), filtered_videos=len(proxy_rows), selected_videos=len(selected),
@@ -290,6 +300,9 @@ def action_counts(items: list[Item], selected: list[Item], proxy_rows: list[Item
         renameable_all=sum(i.can_rename for i in items),
         renameable_filtered=sum(i.can_rename for i in proxy_rows),
         renameable_selected=sum(i.can_rename for i in selected),
+        editable_all=sum(_editable(i) for i in items),
+        editable_filtered=sum(_editable(i) for i in proxy_rows),
+        editable_selected=sum(_editable(i) for i in selected),
         downloadable_all=sum(_downloadable(i) for i in items),
         downloadable_filtered=sum(_downloadable(i) for i in proxy_rows),
         downloadable_selected=sum(_downloadable(i) for i in selected),
@@ -310,6 +323,18 @@ class VideoTableModel(QAbstractTableModel):
         self.items = list(items)
         self._row_by_uid = {id(item): row for row, item in enumerate(self.items)}
         self.endResetModel()
+
+    def append_items(self, items: list[Item]) -> None:
+        """Append new rows without resetting existing Item identities/selections."""
+
+        items = list(items)
+        if not items:
+            return
+        first = len(self.items)
+        self.beginInsertRows(QModelIndex(), first, first + len(items) - 1)
+        self.items.extend(items)
+        self._row_by_uid = {id(item): row for row, item in enumerate(self.items)}
+        self.endInsertRows()
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self.items)

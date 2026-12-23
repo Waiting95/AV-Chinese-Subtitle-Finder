@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QIcon
 
 from .paths import resource_path
-from . import __version__
+from . import window_title
 
 
 def ensure_app(argv: list[str] | None = None) -> QApplication:
@@ -20,7 +20,7 @@ def ensure_app(argv: list[str] | None = None) -> QApplication:
     if app is None:
         app = QApplication(list(argv or sys.argv[:1]))
     app.setApplicationName("SubtitleFinder")
-    app.setApplicationDisplayName(f"SubtitleFinder v{__version__}")
+    app.setApplicationDisplayName(window_title())
     app.setOrganizationName("SubtitleFinder")
     try:
         app.setStyle("Fusion")

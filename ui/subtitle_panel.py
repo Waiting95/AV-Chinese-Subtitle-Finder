@@ -479,7 +479,8 @@ class SubtitlePanel(QWidget):
             warnings.append(warn)
         if (item.status or "").startswith("下载失败"):
             reason = item.status.split("：", 1)[1] if "：" in item.status else "下载没有完成。"
-            warn = QLabel(f"上次下载失败：{reason}。候选仍保留，可直接重试。"); warn.setObjectName("inspWarning"); warn.setWordWrap(True)
+            hint = "" if "重新扫描" in reason else "候选仍保留，可直接重试。"
+            warn = QLabel(f"上次下载失败：{reason}。{hint}"); warn.setObjectName("inspWarning"); warn.setWordWrap(True)
             warnings.append(warn)
         for warn in warnings:
             fl.addWidget(warn)

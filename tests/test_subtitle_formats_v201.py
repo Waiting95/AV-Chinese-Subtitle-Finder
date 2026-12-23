@@ -46,6 +46,24 @@ class AlternateSubtitlePayloadTests(unittest.TestCase):
         self.candidate = app.Candidate("DEMO-112", "https://example.invalid/p", zh_url="https://example.invalid/a.srt")
         self.target = self.item.video.with_suffix(".srt")
 
+    def test_single_digit_hour(self):
+        data = b"1\r\n0:00:04,791 --> 0:00:06,707\r\nA\r\n"
+        self.assertTrue(app.srt_looks_valid(data.replace(b"--> 0:", b"--> 00:")))
+        path = app.download(self.item, self.candidate, fetcher=lambda _: data)
+        self.assertEqual(path.read_bytes(), data)
+
+    def test_html_gone_even_with_preview(self):
+        for status in (404, 410):
+            data = f"<html><head><title>{status} 未找到</title></head>\n00:00:00,000 --> 00:00:01,000\n</html>".encode()
+            self.assertFalse(app.srt_looks_valid(data))
+            with self.assertRaises(app.ResourceGoneError) as caught:
+                app.download(self.item, self.candidate, fetcher=lambda _: data)
+            self.assertEqual(caught.exception.status, status)
+            self.assertIsInstance(caught.exception, app.ErrorPageSubtitle)
+            self.assertIn(f"{len(data)} 字节", str(caught.exception))
+            self.assertIn(f"{status} 错误页", str(caught.exception))
+            self.assertFalse(self.item.video.with_suffix(".srt").exists())
+
     def test_ass_payload_is_converted_to_valid_same_name_srt(self):
         raw = LOCALIZED_ASS.encode("utf-8-sig")
         self.assertFalse(app.srt_looks_valid(raw))

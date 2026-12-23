@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-# SubtitleFinder v2.0.1 — PySide6 Studio, Windows x64 one-file build.
+# SubtitleFinder v2.1.0 — PySide6 Studio, Windows x64 one-file build.
 
 
 a = Analysis(

@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-rem Prefer the self-contained v2.0.1 release executable when it exists.
+rem Prefer the self-contained v2.1.0 release executable when it exists.
 if exist "dist\SubtitleFinder.exe" (
   start "" "dist\SubtitleFinder.exe"
   exit /b 0

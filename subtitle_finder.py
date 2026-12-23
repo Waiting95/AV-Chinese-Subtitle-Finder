@@ -51,7 +51,7 @@ from settings import (
     settings_path_for,
 )
 
-VERSION = "2.0.1"
+VERSION = "2.1.0"
 __version__ = VERSION
 BASE = "https://www.subtitlecat.com/"
 DOWNLOAD_WRITE_ATTEMPTS = 3
@@ -71,6 +71,14 @@ LTX_RE = re.compile(r"(?<![A-Za-z])LTX(?![A-Za-z])", re.I)
 EXISTING_U_RE = re.compile(r"[-_](U)(?![A-Za-z0-9])", re.I)
 CHINESE_MARKER_RE = re.compile(r"[-_](UC|C)(?![A-Za-z0-9])", re.I)
 TRAILING_NOTE_RE = re.compile(r"(?:\s*(?:（[^（）]*）|\([^()]*\)|【[^【】]*】|\[[^\[\]]*\]))+\s*$")
+# Explicit numeric parts such as DV-939-1 .. DV-939-4, DVAJ-058-1 or
+# DV-939-01.  Only a standalone one/two digit token can be a part: 4K,
+# 1080P and four-digit years never match this pattern.
+SEGMENT_TOKEN_RE = re.compile(r"[-_](\d{1,2})(?![A-Za-z0-9])")
+# A part is allowed to be followed only by existing release/version markers.
+SEGMENT_TAIL_RE = re.compile(
+    r"^(?:[-_ .]*(?:U|LTX|UC|C|restored(?:_wm)?))*[-_ .]*$", re.I
+)
 # Domain-looking tokens before the real code (for example hhd800.com@JUR-928)
 # must not win the "first code-like string" contest.
 COMMON_TLDS = {
@@ -113,6 +121,14 @@ class ResourceGoneError(RuntimeError):
         self.status = status
         self.url = url
         super().__init__(f"HTTP {status}，下载地址已失效")
+
+
+class ErrorPageSubtitle(ResourceGoneError):
+    """A successful transfer containing an error page instead of subtitles."""
+
+    def __init__(self, status: int, url: str, size: int):
+        super().__init__(status, url)
+        self.args = (f"下载的文件（{size} 字节）内容是 {status} 错误页，没有可用字幕",)
 
 
 class _TransientHTTPError(RuntimeError):
@@ -174,12 +190,40 @@ def _split_trailing_notes(stem: str) -> tuple[str, str]:
     return stem[:match.start()], stem[match.start():]
 
 
+def _numeric_segment(stem: str, code_match: re.Match[str]) -> tuple[str, int, int, str]:
+    """Locate one unambiguous explicit numeric part after the release code.
+
+    Returns ``(digits, start, end, problem)`` where ``start:end`` covers the
+    separator and digits in ``stem``.  With no part the first three values are
+    empty/``-1``.  If the filename contains several possible part tokens, or a
+    part followed by something that is not a known version marker, the result
+    is deliberately ambiguous: callers must keep the original name for manual
+    review instead of guessing and swallowing a suffix.
+    """
+
+    remainder = stem[code_match.end():]
+    matches = list(SEGMENT_TOKEN_RE.finditer(remainder))
+    if not matches:
+        return "", -1, -1, ""
+    if len(matches) > 1:
+        return "", -1, -1, "文件名含多个数字分段候选，无法可靠拆分"
+    match = matches[0]
+    tail = remainder[match.end():]
+    if not SEGMENT_TAIL_RE.fullmatch(tail):
+        return "", -1, -1, "数字分段后存在无法识别的标记，无法可靠拆分"
+    start = code_match.end() + match.start()
+    end = code_match.end() + match.end()
+    return match.group(1), start, end, ""
+
+
 def normalize_video_name(path: Path) -> Path | None:
     """Return the canonical video path, or None when no code can be extracted.
 
     Only the basename changes: the parent directory, original extension and
-    trailing bracketed remarks are preserved. Existing files and subtitle
-    sidecars are never touched here.
+    trailing bracketed remarks are preserved. An explicit numeric part such as
+    ``-01`` is retained as ``CODE[-VERSION]-01``; ambiguous numeric parts make
+    the result non-normalizable so callers do not silently drop a segment.
+    Existing files and subtitle sidecars are never touched here.
     """
     path = Path(path)
     if path.suffix.lower() not in VIDEO_EXTS:
@@ -188,11 +232,17 @@ def normalize_video_name(path: Path) -> Path | None:
     match = _code_match(stem)
     if not match:
         return None
+    segment, seg_start, seg_end, seg_problem = _numeric_segment(stem, match)
+    if seg_problem:
+        return None
+    working = stem
+    if segment:
+        working = stem[:seg_start] + stem[seg_end:]
     code = f"{match.group(1).upper()}-{match.group(2)}"
-    suffix = stem[match.end():]
+    suffix = working[match.end():]
     # restored_wm is a watermark-release marker equivalent to LTX.
-    has_ltx = bool(LTX_RE.search(stem)) or bool(RESTORED_WM_RE.search(stem))
-    has_u = bool(RESTORED_RE.search(stem)) or has_ltx or bool(EXISTING_U_RE.search(suffix))
+    has_ltx = bool(LTX_RE.search(working)) or bool(RESTORED_WM_RE.search(working))
+    has_u = bool(RESTORED_RE.search(working)) or has_ltx or bool(EXISTING_U_RE.search(suffix))
     chinese = _chinese_marker(suffix)
     parts = [code]
     if chinese == "UC":
@@ -208,7 +258,10 @@ def normalize_video_name(path: Path) -> Path | None:
             parts.append("LTX")
         if chinese:
             parts.append(chinese)
-    return path.with_name("-".join(parts) + note + path.suffix)
+    canonical = "-".join(parts)
+    if segment:
+        canonical += "-" + segment
+    return path.with_name(canonical + note + path.suffix)
 
 
 def code_in_title(title: str, code: str) -> bool:
@@ -752,7 +805,7 @@ class SubtitleCatClient:
 
 
 _SRT_TIMING_RE = re.compile(
-    r"\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}"
+    r"(?m)^[ \t]*\d{1,2}:\d{2}:\d{2}[,.]\d{3}[ \t]*-->[ \t]*\d{1,2}:\d{2}:\d{2}[,.]\d{3}"
 )
 _ASS_TIME_RE = re.compile(r"^\s*(\d+):(\d{2}):(\d{2})[.,](\d{1,3})\s*$")
 _ASS_OVERRIDE_RE = re.compile(r"\{[^{}]*\}")
@@ -792,9 +845,13 @@ def _decode_subtitle_text(data: bytes) -> str | None:
         return None
 
 
+_HTML_START = re.compile(r"\s*(?:<!doctype\s+html|<html|<head|<body|<title|<h1)\b", re.I)
+_HTML_GONE = re.compile(r"<(?:title|h1)\b[^>]*>\s*(404|410)\b", re.I)
+
+
 def srt_looks_valid(data: bytes) -> bool:
     text = _decode_subtitle_text(data)
-    return bool(text is not None and _SRT_TIMING_RE.search(text))
+    return bool(text and not _HTML_START.match(text) and _SRT_TIMING_RE.search(text))
 
 
 def _ass_time_to_ms(value: str) -> int | None:
@@ -946,7 +1003,14 @@ def download(item: Item, candidate: Candidate, *, fetcher=None) -> Path:
     if destination.exists():
         raise FileExistsError(f"已存在：{destination.name}")
     data = (fetcher or fetch)(url)
-    if not srt_looks_valid(data):
+    # Some missing files are served with HTTP 200 and an nginx error page.
+    text = _decode_subtitle_text(data) or ""
+    if _HTML_START.match(text):
+        gone = _HTML_GONE.search(text)
+        if gone:
+            raise ErrorPageSubtitle(int(gone[1]), url, len(data))
+        raise RuntimeError("网站返回了网页，不是有效的 SRT 字幕")
+    if not _SRT_TIMING_RE.search(text):
         converted = convert_ass_to_srt(data)
         if converted is None:
             raise RuntimeError("下载内容不是有效的 SRT，也不是可转换的 ASS/SSA 字幕")

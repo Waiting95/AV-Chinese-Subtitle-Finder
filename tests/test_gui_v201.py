@@ -67,7 +67,7 @@ class V201GuiTests(unittest.TestCase):
 
     # ------------------------------------------------------------------ brand/theme
     def test_version_single_source_and_original_a1_assets(self):
-        self.assertEqual(app.VERSION, "2.0.1")
+        self.assertEqual(app.VERSION, "2.1.0")
         self.assertEqual(ui_version, app.VERSION)
         repo = Path(app.__file__).resolve().parent
         src = repo / "resources" / "branding" / "A1"
@@ -79,9 +79,9 @@ class V201GuiTests(unittest.TestCase):
         self.assertEqual(ico_sizes(ico), (16, 20, 24, 32, 40, 48, 64, 96, 128, 256))
 
         w = self.window(); qwait(80)
-        self.assertEqual(w.windowTitle(), "SubtitleFinder v2.0.1")
-        self.assertEqual(w.header.version.text(), "v2.0.1")
-        self.assertEqual(QApplication.instance().applicationDisplayName(), "SubtitleFinder v2.0.1")
+        self.assertEqual(w.windowTitle(), "SubtitleFinder v2.1.0")
+        self.assertEqual(w.header.version.text(), "v2.1.0")
+        self.assertEqual(QApplication.instance().applicationDisplayName(), "SubtitleFinder v2.1.0")
         def center(pic):
             img = pic.toImage(); c = img.pixelColor(img.width() // 2, img.height() // 2)
             return (c.red(), c.green(), c.blue())
@@ -96,7 +96,7 @@ class V201GuiTests(unittest.TestCase):
         w.open_settings(); dlg = w._settings_dialog; qwait(130)
         dlg.nav.setCurrentRow(dlg._nav_index["about"]); qwait(100)
         self.assertTrue(close_color(center(dlg.about_logo.pixmap()), center(brand_pixmap("light", 96))))
-        self.assertIn("2.0.1", self.texts(dlg))
+        self.assertIn("2.1.0", self.texts(dlg))
         w._on_theme_requested("dark"); qwait(140)
         self.assertTrue(close_color(center(dlg.about_logo.pixmap()), center(brand_pixmap("dark", 96))))
         dlg.reject(); qwait(80)
@@ -388,8 +388,8 @@ class V201GuiTests(unittest.TestCase):
 
     def test_contextual_empty_selection_and_single_video_states(self):
         w = self.window(); qwait(70)
-        self.assertEqual(w.empty_title.text(), "选择文件夹，开始扫描视频")
-        self.assertEqual(w.empty_btn.text(), "选择文件夹")
+        self.assertEqual(w.empty_title.text(), "添加视频文件")
+        self.assertEqual(w.empty_btn.text(), "选择目录")
         self.assertEqual(self._title(w), "选择一个视频查看字幕详情")
         self.assertNotIn("查看右侧文件夹范围", self.texts(w.subtitle))
 

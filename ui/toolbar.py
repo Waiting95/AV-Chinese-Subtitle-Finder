@@ -131,6 +131,19 @@ class PathBar(QWidget):
         self.cache_pill.setProperty("enabled", "true" if enabled else "false")
         self.cache_pill.style().unpolish(self.cache_pill); self.cache_pill.style().polish(self.cache_pill)
 
+    def set_location(self, text: str, tooltip: str = "", *, editable: bool,
+                     caption: str = "当前目录") -> None:
+        """Show a real editable folder or a read-only multi-source summary."""
+
+        self.caption.setText(caption)
+        self.folder_edit.blockSignals(True)
+        self.folder_edit.setText(text)
+        self.folder_edit.setCursorPosition(0)
+        self.folder_edit.setToolTip(tooltip)
+        self.folder_edit.setReadOnly(not editable)
+        self.folder_edit.setAccessibleName("当前视频文件夹" if editable else "本次导入来源（只读）")
+        self.folder_edit.blockSignals(False)
+
     def set_editing_enabled(self, enabled: bool) -> None:
         self.folder_edit.setEnabled(enabled)
         self.choose_btn.setEnabled(enabled)
@@ -405,9 +418,9 @@ class MainToolbar(QWidget):
         self.act_search_all.setText(f"批量搜索全部（{c.searchable_all}）{hidden}")
         self.act_force_selected.setText(f"强制搜索选中项（{c.selected_codes} 个番号）")
         self.act_force_all.setText(f"强制搜索全部（{c.searchable_all}）{hidden}")
-        self.act_rename_selected.setText(f"重命名选中视频（{c.renameable_selected}）")
-        self.act_rename_filtered.setText(f"重命名当前筛选结果（{c.renameable_filtered}）")
-        self.act_rename_all.setText(f"重命名全部可处理视频（{c.renameable_all}）{hidden}")
+        self.act_rename_selected.setText(f"重命名选中视频（{c.editable_selected}）")
+        self.act_rename_filtered.setText(f"重命名当前筛选结果（{c.editable_filtered}）")
+        self.act_rename_all.setText(f"重命名全部可处理视频（{c.editable_all}）{hidden}")
         self.act_download_current.setText(f"下载当前候选字幕（{1 if self._can_download_current else 0}）")
         self.act_download_selected.setText(f"下载选中视频的最佳字幕（{c.downloadable_selected}）")
         self.act_download_filtered.setText(f"下载当前筛选结果的最佳字幕（{c.downloadable_filtered}）")
@@ -418,9 +431,9 @@ class MainToolbar(QWidget):
         self._set_enabled(self.act_search_all, not busy and c.searchable_all > 0)
         self._set_enabled(self.act_force_selected, not busy and c.selected_codes > 0 and c.searchable_selected > 0)
         self._set_enabled(self.act_force_all, not busy and c.searchable_all > 0)
-        self._set_enabled(self.act_rename_selected, not busy and c.renameable_selected > 0)
-        self._set_enabled(self.act_rename_filtered, not busy and c.renameable_filtered > 0)
-        self._set_enabled(self.act_rename_all, not busy and c.renameable_all > 0)
+        self._set_enabled(self.act_rename_selected, not busy and c.editable_selected > 0)
+        self._set_enabled(self.act_rename_filtered, not busy and c.editable_filtered > 0)
+        self._set_enabled(self.act_rename_all, not busy and c.editable_all > 0)
         self._set_enabled(self.act_download_current, not busy and self._can_download_current)
         self._set_enabled(self.act_download_selected, not busy and c.downloadable_selected > 0)
         self._set_enabled(self.act_download_filtered, not busy and c.downloadable_filtered > 0)
@@ -437,6 +450,7 @@ class MainToolbar(QWidget):
                                     "download": "下载完成后取消后续项目",
                                     "rename": "在下一个文件前停止重命名",
                                     "scan": "忽略本次扫描结果（进行中的目录调用结束后）",
+                                    "import": "取消导入：保留当前列表和原有结果",
                                     "refresh": "取消当前搜索"}.get(self._operation, "取消当前任务"))
         if busy:
             self.search_btn.setToolTip("任务运行中，搜索操作暂停")

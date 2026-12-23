@@ -20,6 +20,7 @@ from subtitle_finder import format_bytes
 
 from .icons import brand_pixmap, icon, pixmap
 from . import __version__
+from .rename_editor import RenameDialog
 from .theme_manager import DENSITIES, THEME_OPTIONS, ThemeManager
 from .widgets import clear_layout
 
@@ -233,62 +234,6 @@ class ConfirmDialog(QDialog):
         buttons.addWidget(cancel); buttons.addWidget(ok); root.addLayout(buttons)
         self._cancel = cancel
         self.setTabOrder(cancel, ok)
-
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        self._cancel.setFocus(Qt.FocusReason.OtherFocusReason)
-
-
-class RenameDialog(QDialog):
-    """Preview every pending basename change; Cancel is the default button."""
-
-    def __init__(self, theme: ThemeManager, targets: list, considered: list, scope_label: str,
-                 filter_active: bool, hidden_all: int = 0, parent=None):
-        super().__init__(parent)
-        self.theme = theme
-        self.targets = list(targets)
-        self.setObjectName("renameDialog")
-        self.setWindowTitle("确认重命名")
-        self.setModal(True)
-        self.resize(900, 660)
-        root = QVBoxLayout(self); root.setContentsMargins(22, 17, 22, 14); root.setSpacing(9)
-        head = QHBoxLayout(); head.setSpacing(10)
-        ico = QLabel(); ico.setPixmap(pixmap("pencil", theme.tokens["accent_text"], 22)); head.addWidget(ico)
-        titles = QVBoxLayout(); titles.setSpacing(0)
-        t = QLabel(f"确认重命名 {len(self.targets)} 个视频？"); t.setObjectName("dialogTitle"); titles.addWidget(t)
-        st = QLabel("请逐项核对原始文件名与规范文件名；只有明确确认后才会执行。"); st.setObjectName("dialogSubtitle"); st.setWordWrap(True); titles.addWidget(st)
-        head.addLayout(titles, 1); root.addLayout(head)
-        conflicts = sum(1 for i in considered if (i.normalize_status or "").startswith("冲突"))
-        skipped = max(0, len(considered) - len(self.targets))
-        stats = QHBoxLayout(); stats.setSpacing(8)
-        for caption, value, color in (("将重命名", str(len(self.targets)), "accent_text"), ("冲突，保持原样", str(conflicts), "warning"), ("此范围不处理", str(skipped), "text2")):
-            box = QFrame(); box.setObjectName("cacheMetricBox"); bl = QVBoxLayout(box); bl.setContentsMargins(11, 7, 11, 8); bl.setSpacing(0)
-            cap = QLabel(caption); cap.setObjectName("cacheMetricLabel"); val = QLabel(value); val.setObjectName("cacheBigValue"); val.setStyleSheet(f"color: {theme.color(color)};")
-            bl.addWidget(cap); bl.addWidget(val); stats.addWidget(box, 1)
-        root.addLayout(stats)
-        scope_text = f"操作范围：{scope_label}（{len(considered)} 个视频）"
-        if filter_active and scope_label.startswith("全部"):
-            scope_text += f" · 包含当前未显示的 {hidden_all} 个视频"
-        scope = QLabel(scope_text); scope.setObjectName("inspMuted"); scope.setWordWrap(True); root.addWidget(scope)
-        table = QListWidget(); table.setObjectName("renameList"); table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        table.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
-        show = self.targets[:500]
-        for i, item in enumerate(show, 1):
-            text = f"{i:02d}    原始：{item.video.name}    →    规范：{item.normalized.name if item.normalized else '?'}"
-            li = QListWidgetItem(text); li.setToolTip(f"{item.video}\n→ {item.normalized}")
-            table.addItem(li)
-        table.setMinimumHeight(190)
-        root.addWidget(table, 1)
-        if len(self.targets) > len(show):
-            more = QLabel(f"共 {len(self.targets)} 项，这里预览前 {len(show)} 项；确认后全部 {len(self.targets)} 项都会处理。"); more.setObjectName("inspMuted"); root.addWidget(more)
-        notes = QLabel("安全保证：只重命名状态为“可重命名”的视频；不覆盖任何已有文件；不改动、不删除、不重命名已有 .srt；冲突和未识别项保持原样。完成后自动重新扫描列表。")
-        notes.setObjectName("settingsSummary"); notes.setWordWrap(True); root.addWidget(notes)
-        buttons = QHBoxLayout(); buttons.addStretch(1)
-        btn_cancel = QPushButton("取消，保持原样"); btn_cancel.clicked.connect(self.reject); btn_cancel.setDefault(True); btn_cancel.setAutoDefault(True)
-        btn_ok = QPushButton(f"重命名 {len(self.targets)} 个视频"); btn_ok.setProperty("role", "primary"); btn_ok.clicked.connect(self.accept); btn_ok.setAutoDefault(False)
-        buttons.addWidget(btn_cancel); buttons.addWidget(btn_ok); root.addLayout(buttons)
-        self._cancel = btn_cancel
-        self.setTabOrder(btn_cancel, btn_ok)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)

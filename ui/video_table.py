@@ -15,6 +15,7 @@ class VideoTableView(QTableView):
     viewportResized = Signal()
     copyRequested = Signal()
     viewRequested = Signal()
+    locateRequested = Signal()
 
     def __init__(self, model: VideoTableModel, proxy: VideoFilterProxyModel, theme: ThemeManager, parent=None):
         super().__init__(parent)
@@ -59,7 +60,11 @@ class VideoTableView(QTableView):
             event.accept()
             return
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            self.viewRequested.emit(); event.accept(); return
+            if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                self.locateRequested.emit()
+            else:
+                self.viewRequested.emit()
+            event.accept(); return
         super().keyPressEvent(event)
 
     def refresh_row_heights(self) -> None:

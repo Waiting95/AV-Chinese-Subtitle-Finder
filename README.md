@@ -2,7 +2,16 @@
 
 整理视频文件名，按番号批量搜索中文字幕，下载后直接用 PotPlayer 等播放器加载同名字幕。
 
-[官方网站](https://waiting95.github.io/AV-Chinese-Subtitle-Finder/)　·　**[下载 v2.0.1 · Windows x64 免安装版](https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/download/v2.0.1/SubtitleFinder-v2.0.1.exe)**　·　[发布说明与 SHA-256](https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/tag/v2.0.1)　·　[使用指南](使用说明.txt)　·　[更新日志](更新日志.md)
+[官方网站](https://waiting95.github.io/AV-Chinese-Subtitle-Finder/)　·　**[下载 v2.1.0 · Windows x64 免安装版](https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/download/v2.1.0/SubtitleFinder-v2.1.0.exe)**　·　[发布说明与 SHA-256](https://github.com/Waiting95/AV-Chinese-Subtitle-Finder/releases/tag/v2.1.0)　·　[使用指南](使用说明.txt)　·　[更新日志](更新日志.md)
+
+## v2.1.0 · 批量改名与字幕联动
+
+- 将视频或文件夹拖入窗口即可扫描。按住 Ctrl 拖入可追加并去重，单独拖入视频只处理指定文件。
+- 按 F2 打开批量重命名编辑器。逐条或多选调整版本标记，例如将 `ABC-123-U.mp4` 改为 `ABC-123-U-LTX.mp4`。确认前可核对目标名、勾选范围与冲突。
+- 在软件内改名时，可将同目录、同主文件名的 `.srt` 一起改名。不会监听资源管理器中的外部改名。目标已占用时不覆盖。
+- 右键「打开文件所在位置」可在资源管理器中选中视频。无法选中时尝试打开文件夹。
+- 修复 115 挂载盘仅文件 ID 变化时，部分无字幕视频改名后仍使用旧路径下载的问题。无法确认时暂停该项下载，请先核对目录并重新扫描。
+- 支持小时为一位数字的 SRT 时间码。下载到 404 或 410 错误网页时，重新查询一次并提示原因，避免保存无效字幕。
 
 ![Studio 深色工作台](screenshots/v2.0.1/v2-dark.png)
 

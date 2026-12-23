@@ -1,4 +1,4 @@
-"""MainWindow for SubtitleFinder v2.0.1 · Studio (PySide6, native widgets)."""
+"""MainWindow for SubtitleFinder v2.1.0 · Studio (PySide6, native widgets)."""
 
 from __future__ import annotations
 
@@ -9,20 +9,32 @@ import time
 from PySide6.QtCore import QEvent, QItemSelectionModel, QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractSpinBox, QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout,
+    QAbstractItemView, QAbstractSpinBox, QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QSplitter,
     QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from search_scheduler import SearchScheduler, SearchStats
 from settings import DEFAULT_SETTINGS
+from import_sources import (
+    SOURCE_DIRECTORY, ImportSource, describe_import_sources, format_import_outcome,
+    merge_import_sources, remap_file_sources, summarize_drop_paths,
+    update_import_recursive,
+)
 import subtitle_finder as core
+from rename_plan import (
+    FrozenRenamePlan, OUTCOME_FAILED_RESTORED, OUTCOME_FAILED_UNCHANGED,
+    OUTCOME_MANUAL_REVIEW, OUTCOME_PAUSED, OUTCOME_SUCCESS, RenameExecutionReport,
+    freeze_legacy_items, path_key,
+)
 from subtitle_finder import (
     Item, SearchSession, format_duration, local_skip_decision, subtitle_path,
 )
 
 from .dialogs import Command, CommandPalette, ConfirmDialog, RenameDialog, SettingsDialog
-from . import __version__
+from .rename_editor import RenameReportDialog
+from . import window_title
+from .drag_overlay import DragOverlay
 from .icons import icon, pixmap
 from .models import (
     COL_CODE, COL_MODE, COL_NORMALIZED, COL_ORIGINAL, COL_RENAME, COL_SPACER, COL_STATUS, COLUMN_COUNT,
@@ -36,7 +48,9 @@ from .theme_manager import DENSITIES, THEME_OPTIONS, ThemeManager
 from .toolbar import MainToolbar, PathBar, TopHeader
 from .video_table import VideoTableView
 from .widgets import Sidebar
-from .workers import DownloadWorker, RenameWorker, ScanWorker, SearchWorker
+from .workers import (
+    DownloadWorker, ImportWorker, RenameWorker, RevealLocationWorker, ScanWorker, SearchWorker,
+)
 
 
 def _ui_clock(seconds: float | None) -> str:
@@ -211,7 +225,7 @@ class MainWindow(QMainWindow):
         self.prefs = prefs or UiPreferences()
         self.theme = theme or ThemeManager(self.app, self.prefs.theme(), self.prefs.density())
         self.theme.apply()
-        self.setWindowTitle(f"SubtitleFinder v{__version__}")
+        self.setWindowTitle(window_title())
         from .paths import resource_path
         from PySide6.QtGui import QIcon
         app_icon = QIcon(str(resource_path("app.ico")))
@@ -235,6 +249,15 @@ class MainWindow(QMainWindow):
         self._scan_folder: Path | None = None
         self._pending_rename_summary = None
         self._pending_rename_notes: dict[str, str] = {}
+        self._rename_watch: list[tuple[Path, Item]] = []
+        self._import_sources: list[ImportSource] = []
+        self._location_text = ""
+        self._scan_context: dict = {}
+        self._location_workers: set = set()
+        self._drag_active = False
+        self._drag_paths: list[str] = []
+        self._drag_summary = None
+        self._drag_busy_notified = False
         self._idle_status_data: tuple[str, str, list[str]] | None = None
         self._search_planned = False
         self.last_stats = SearchStats()
@@ -251,6 +274,7 @@ class MainWindow(QMainWindow):
         self._pending_inspector_focus = False
         self._settings_dialog: SettingsDialog | None = None
         self._rename_dialog: RenameDialog | None = None
+        self._rename_report_dialog: RenameReportDialog | None = None
         self._palette: CommandPalette | None = None
         self._popup: QWidget | None = None
         self._save_timer = QTimer(self); self._save_timer.setSingleShot(True); self._save_timer.setInterval(250)
@@ -326,6 +350,7 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         central = QWidget(); central.setObjectName("appRoot")
         self.setCentralWidget(central)
+        self.setAcceptDrops(True)
         root = QVBoxLayout(central); root.setContentsMargins(0, 0, 0, 0); root.setSpacing(0)
         self.header = TopHeader(self.theme)
         self.pathbar = PathBar(self.theme)
@@ -376,6 +401,9 @@ class MainWindow(QMainWindow):
         root.addWidget(self.status_strip)
         self.toast = Toast(self)
         self.toast.set_anchor_provider(self._toast_anchor_rect)
+        self.drag_overlay = DragOverlay(central, self.theme)
+        self.drag_overlay.setGeometry(central.rect())
+        self.app.installEventFilter(self)
         self._table_empty_state()
 
     def _build_empty_page(self) -> QWidget:
@@ -383,12 +411,14 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(page); lay.setContentsMargins(28, 24, 28, 24); lay.setSpacing(8)
         lay.addStretch(1)
         self.empty_icon = QLabel(); self.empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter); lay.addWidget(self.empty_icon)
-        self.empty_title = QLabel("选择文件夹，开始扫描视频"); self.empty_title.setObjectName("emptyTitle"); self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty_body = QLabel("先选择视频所在文件夹。扫描只读取文件名与同名字幕状态，不会改动文件；核对规范文件名后再搜索字幕。"); self.empty_body.setObjectName("emptyBody"); self.empty_body.setAlignment(Qt.AlignmentFlag.AlignCenter); self.empty_body.setWordWrap(True)
-        self.empty_btn = QPushButton("选择文件夹"); self.empty_btn.setProperty("role", "primary"); self.empty_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.empty_title = QLabel("添加视频文件"); self.empty_title.setObjectName("emptyTitle"); self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_body = QLabel("将视频或文件夹拖到这里\n或点击上方「选择目录」开始扫描"); self.empty_body.setObjectName("emptyBody"); self.empty_body.setAlignment(Qt.AlignmentFlag.AlignCenter); self.empty_body.setWordWrap(True)
+        self.empty_btn = QPushButton("选择目录"); self.empty_btn.setProperty("role", "primary"); self.empty_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.empty_btn.clicked.connect(self._empty_primary_action)
         lay.addWidget(self.empty_icon); lay.addWidget(self.empty_title); lay.addWidget(self.empty_body)
         lay.addWidget(self.empty_btn, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.empty_hint = QLabel("支持多文件及文件夹导入"); self.empty_hint.setObjectName("emptySupport"); self.empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.empty_hint)
         lay.addStretch(2)
         return page
 
@@ -429,6 +459,7 @@ class MainWindow(QMainWindow):
         self.table.viewportResized.connect(self._on_table_resized)
         self.table.copyRequested.connect(self._copy_selected_codes)
         self.table.viewRequested.connect(self._view_current)
+        self.table.locateRequested.connect(self._open_location_selected)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._show_context_menu)
         self.table.horizontalHeader().sortIndicatorChanged.connect(self._on_sort_changed)
@@ -450,6 +481,12 @@ class MainWindow(QMainWindow):
             sc.setContext(Qt.ShortcutContext.WindowShortcut)
             sc.activated.connect((lambda: self._guarded(handler)) if guarded else handler)
             return sc
+        self._locate_shortcuts = [
+            shortcut("Ctrl+Enter", self._open_location_selected),
+            shortcut("Ctrl+Return", self._open_location_selected),
+        ]
+        for sc in self._locate_shortcuts:
+            sc.setEnabled(False)
         self._shortcuts = [
             shortcut("Ctrl+K", self.open_command_palette),
             shortcut("Ctrl+F", self.focus_search),
@@ -457,6 +494,7 @@ class MainWindow(QMainWindow):
             shortcut("Ctrl+,", self.open_settings, guarded=True),
             shortcut("F5", self.scan, guarded=True),
             shortcut("F2", self._rename_default, guarded=True),
+            *self._locate_shortcuts,
         ]
 
     def _is_text_focus(self) -> bool:
@@ -533,7 +571,7 @@ class MainWindow(QMainWindow):
         self.prefs.set("layout/nav_width_expanded", int(self.nav_width_expanded))
         self.prefs.set("layout/nav_width_collapsed", int(self.nav_width_collapsed))
         self.prefs.set("layout/inspector_width", int(self.inspector_width))
-        self.prefs.set("folder/last", self.pathbar.folder_edit.text().strip())
+        self.prefs.set("folder/last", self._persisted_folder_value())
         self.prefs.set("folder/recursive", bool(self.pathbar.recursive_check.isChecked()))
         self.prefs.set("table/column_widths", {
             mode: {"viewport": int(self._mode_width_viewports.get(mode, 0)),
@@ -561,7 +599,7 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "table"):
             return
         self.table.viewport().update()
-        self.empty_icon.setPixmap(pixmap("fileVideo", self.theme.tokens["text3"], 36))
+        self._table_empty_state()
         self.status_strip.setFixedHeight(26 if self.theme.density.key == "compact" else 28)
         self._schedule_rows_update()
         self._schedule_derived()
@@ -569,6 +607,7 @@ class MainWindow(QMainWindow):
         self.toast.refresh_theme(self.theme)
         if self.toast.isVisible():
             self.toast.reposition()
+        self.drag_overlay.refresh_theme()
 
     def _refresh_toolbar_icons(self) -> None:
         # Action icons are recoloured through the shared actions' menus.
@@ -611,7 +650,32 @@ class MainWindow(QMainWindow):
                 lab.show()
 
     def _show_startup_status(self) -> None:
-        self._set_status("● 就绪", "idle", ["选择文件夹开始扫描", "", "", ""])
+        self._set_status("● 就绪", "idle", ["拖入视频或选择目录开始扫描", "", "", ""])
+
+    # ----------------------------------------------------- import source state
+    def _display_import_sources(self) -> None:
+        display = describe_import_sources(self._import_sources)
+        self.pathbar.set_location(
+            display.text, display.tooltip, editable=display.editable, caption=display.caption
+        )
+        self._location_text = display.text
+
+    def _active_import_sources(self) -> list[ImportSource] | None:
+        """Only the explicit source list is authoritative, never a summary label."""
+
+        if not self._import_sources or self.pathbar.folder_edit.text() != self._location_text:
+            return None
+        return update_import_recursive(self._import_sources, self.pathbar.recursive_check.isChecked())
+
+    def _persisted_folder_value(self) -> str:
+        """Persist a genuine single folder, never a multi-source summary."""
+
+        if self._import_sources and self.pathbar.folder_edit.text() == self._location_text:
+            if len(self._import_sources) == 1 and self._import_sources[0].is_directory:
+                return str(self._import_sources[0].path)
+            return ""
+        text = self.pathbar.folder_edit.text().strip()
+        return text if Path(text).is_dir() else ""
 
     # ------------------------------------------------------- empty/table foot
     def _table_empty_state(self) -> None:
@@ -622,15 +686,18 @@ class MainWindow(QMainWindow):
         if not is_empty:
             return
         if not has_items:
-            self.empty_title.setText("选择文件夹，开始扫描视频")
-            self.empty_body.setText("先选择视频所在文件夹。扫描只读取文件名与同名字幕状态，不会改动文件；核对规范文件名后再搜索字幕。")
-            self.empty_btn.setText("选择文件夹"); self.empty_btn.setProperty("role", "primary")
+            self.empty_title.setText("添加视频文件")
+            self.empty_body.setText("将视频或文件夹拖到这里\n或点击上方「选择目录」开始扫描")
+            self.empty_btn.setText("选择目录"); self.empty_btn.setProperty("role", "primary")
+            self.empty_icon.setPixmap(pixmap("folderOpen", self.theme.tokens["accent"], 48))
+            self.empty_hint.setVisible(True)
         else:
             self.empty_title.setText("没有匹配的视频")
             self.empty_body.setText("调整筛选分类或搜索关键词；不会对当前未显示的项目执行操作。")
             self.empty_btn.setText("清除筛选与搜索"); self.empty_btn.setProperty("role", "secondary")
+            self.empty_icon.setPixmap(pixmap("fileVideo", self.theme.tokens["text3"], 36))
+            self.empty_hint.setVisible(False)
         self.empty_btn.style().unpolish(self.empty_btn); self.empty_btn.style().polish(self.empty_btn)
-        self.empty_icon.setPixmap(pixmap("fileVideo", self.theme.tokens["text3"], 36))
 
     def _empty_primary_action(self) -> None:
         if not self.model.items:
@@ -703,6 +770,7 @@ class MainWindow(QMainWindow):
     def _on_selection_changed(self, *_args) -> None:
         if getattr(self, "_selection_guard", False):
             return
+        self._update_location_shortcuts()
         self._schedule_derived()
 
     def _on_candidate_selected(self, index: int) -> None:
@@ -773,6 +841,7 @@ class MainWindow(QMainWindow):
             ac = getattr(self, "_current_action_counts", None)
         if ac is None:
             ac = action_counts(self.model.items, self._selected_items(), self.proxy.visible_items())
+        self._update_location_shortcuts()
         filter_active = self.filter_key != "all" or bool(self.query.strip())
         self.toolbar.update_actions(ac, busy=self.busy, operation=self.operation, can_download_current=self._can_download_current())
         self.toolbar.set_filter_active(filter_active)
@@ -1145,6 +1214,9 @@ class MainWindow(QMainWindow):
         self._apply_column_layout()
         if getattr(self, "toast", None) is not None and self.toast.isVisible():
             self.toast.reposition()
+        if getattr(self, "drag_overlay", None) is not None:
+            self.drag_overlay.setGeometry(self.centralWidget().rect())
+            self.drag_overlay._sync_geometry()
         self._schedule_derived()
 
     def showEvent(self, event) -> None:
@@ -1216,27 +1288,43 @@ class MainWindow(QMainWindow):
 
     def choose_folder(self) -> None:
         if self.busy or self._closing: return
-        start = self.pathbar.folder_edit.text().strip() or self.prefs.last_folder() or str(Path.home())
+        start = self._persisted_folder_value() or self.prefs.last_folder() or str(Path.home())
         folder = QFileDialog.getExistingDirectory(self, "选择视频所在文件夹", start)
         if folder:
+            self.pathbar.folder_edit.setReadOnly(False)
             self.pathbar.folder_edit.setText(folder)
             self.scan()
 
     def _on_recursive_changed(self, checked: bool) -> None:
         self.prefs.set("folder/recursive", bool(checked))
         self._save_timer.start()
-        if not self.busy and self._read_folder() is not None:
+        direct = self._import_sources and self.pathbar.folder_edit.text() == self._location_text
+        if direct:
+            self._import_sources = update_import_recursive(self._import_sources, checked)
+            self._display_import_sources()
+        if not self.busy and (direct or self._read_folder() is not None):
             self.scan()
 
     def scan(self, from_rename: bool = False) -> bool:
         if self.busy or self._closing:
             return False
+        sources = self._active_import_sources()
+        if sources:
+            self._scan_context = {"sources": list(sources), "origin": "rescan"}
+            if len(sources) == 1 and sources[0].is_directory:
+                return self._start_legacy_directory_scan(sources[0].path, from_rename)
+            return self._start_source_rescan(sources)
         folder = self._read_folder()
         if folder is None:
             if not from_rename:
                 QMessageBox.warning(self, "文件夹无效", "请先选择视频所在文件夹")
                 self.show_toast("请先选择一个存在的视频文件夹", "warning", "folderOpen")
             return False
+        source = ImportSource(folder, SOURCE_DIRECTORY, self.pathbar.recursive_check.isChecked())
+        self._scan_context = {"sources": [source], "origin": "manual"}
+        return self._start_legacy_directory_scan(folder, from_rename)
+
+    def _start_legacy_directory_scan(self, folder: Path, from_rename: bool) -> bool:
         self._scan_folder = folder
         self._stop_event = threading.Event()
         worker = ScanWorker(folder, self.pathbar.recursive_check.isChecked(), self._stop_event)
@@ -1250,6 +1338,36 @@ class MainWindow(QMainWindow):
         self._start_thread(worker.run, "subtitle-scan")
         return True
 
+    def _start_source_rescan(self, sources: list[ImportSource]) -> bool:
+        self._stop_event = threading.Event()
+        worker = ImportWorker(sources=sources, append=False, stop_event=self._stop_event)
+        worker.finished.connect(self._on_source_rescan_finished)
+        self._active_worker = worker
+        self._set_busy(True, "scan")
+        self._phase = "scanning"
+        self._idle_status_data = None
+        label = f"{len(sources)} 项导入来源" if len(sources) > 1 else "导入的视频文件"
+        self._set_status("● 正在重新扫描导入来源…", "active", [label, "后台扫描中", "", ""])
+        self._start_thread(worker.run, "subtitle-source-scan")
+        return True
+
+    def _on_source_rescan_finished(self, result, error: str, cancelled: bool) -> None:
+        if self._closing:
+            self._set_busy(False)
+            QTimer.singleShot(0, self.close)
+            return
+        if error:
+            self._on_scan_finished(error)
+            return
+        if cancelled or result is None or (self._stop_event is not None and self._stop_event.is_set()):
+            # Keep the old list/sources on cancel.  _on_scan_finished notices
+            # the stop flag before _set_busy clears it and shows the notice.
+            self._on_scan_finished("")
+            return
+        self._scan_context["sources"] = list(result.sources)
+        self._on_scanned(result.new_items)
+        self._on_scan_finished("")
+
     def _start_thread(self, target, name: str) -> None:
         t = threading.Thread(target=target, name=name, daemon=True)
         self._active_thread = t
@@ -1259,7 +1377,19 @@ class MainWindow(QMainWindow):
         if self._closing or (self._stop_event is not None and self._stop_event.is_set()):
             return
         self.items = list(found)
-        self.current_folder = self._scan_folder
+        context_sources = list(self._scan_context.get("sources") or [])
+        if not context_sources and self._scan_folder is not None:
+            # Compatibility for direct callers that only set _scan_folder.
+            context_sources = [ImportSource(
+                self._scan_folder, SOURCE_DIRECTORY, self.pathbar.recursive_check.isChecked()
+            )]
+        self._import_sources = context_sources
+        if len(context_sources) == 1 and context_sources[0].is_directory:
+            self.current_folder = context_sources[0].path
+        else:
+            self.current_folder = None
+        if context_sources:
+            self._display_import_sources()
         self._chosen_candidates.clear()
         self.model.set_items(self.items)
         self._reset_last_stats_after_scan()
@@ -1287,6 +1417,7 @@ class MainWindow(QMainWindow):
                                       existing_subtitles=existing, embedded_subtitles=embedded, unrecognized=unrecognized)
 
     def _on_scan_finished(self, error: str) -> None:
+        was_cancelled = bool(self._stop_event is not None and self._stop_event.is_set())
         self._set_busy(False)
         if self._closing:
             QTimer.singleShot(0, self.close); return
@@ -1294,14 +1425,40 @@ class MainWindow(QMainWindow):
             self._phase = "failed"
             self._set_status("⚠ 扫描失败：" + error, "error", ["请检查文件夹权限或路径", "", "", ""])
             self.show_toast("扫描失败：" + error, "error", "alertTriangle")
+            report = self._pending_rename_summary
+            if isinstance(report, RenameExecutionReport):
+                # The rename itself already finished; do not lose its report
+                # just because the automatic follow-up scan could not run.
+                self._pending_rename_summary = None
+                self._pending_rename_notes.clear()
+                self._show_rename_report(report)
+                msg, _tone, _icon = self._rename_summary_message(report)
+                self.show_toast("重命名后的自动扫描失败：" + error + "。请按 F5 重试。" + msg, "error", "alertTriangle")
+            return
+        if was_cancelled:
+            self._phase = "idle"
+            self._idle_status_data = None
+            counts = all_counts(self.items)
+            self._set_status("● 已取消扫描，当前列表保持不变", "idle",
+                             [f"{len(self.items)} 个视频", f"可重命名 {counts.get('renameable', 0)}", "", ""])
+            self.show_toast("已取消扫描，当前列表保持不变", "info", "minusCircle")
+            report = self._pending_rename_summary
+            if isinstance(report, RenameExecutionReport):
+                # Do not let an old rename result leak into a later scan.
+                self._pending_rename_summary = None
+                self._pending_rename_notes.clear()
+                self._show_rename_report(report)
+            self._refresh_inspector(force=True)
+            self._refresh_derived(force=True)
             return
         # Apply failure notes from the just-finished rename after rescanning.
         failed_note_text = ""
         if self._pending_rename_notes:
             notes = dict(self._pending_rename_notes); self._pending_rename_notes.clear()
             failed_note_text = next((note for note in notes.values() if note), "")
+            notes_by_key = {path_key(path): note for path, note in notes.items()}
             for item in self.items:
-                note = notes.get(str(item.video))
+                note = notes_by_key.get(path_key(item.video))
                 if note:
                     item.normalize_status = note
                     self.model.refresh_item(item)
@@ -1311,26 +1468,14 @@ class MainWindow(QMainWindow):
         counts = all_counts(self.items)
         summary = self._pending_rename_summary
         self._pending_rename_summary = None
-        if summary is not None:
-            succeeded, failed, cancelled, error_text = summary
-            if error_text:
-                msg = "重命名任务异常结束：" + error_text
-                tone = "error"; icon_name = "alertTriangle"
-            elif failed:
-                detail = f"（{failed_note_text}）" if failed_note_text else ""
-                msg = f"重命名结束：成功 {succeeded} 个，失败 {failed} 个。{detail}失败项保留原文件名，可查看列表或重试。"
-                tone = "warning"; icon_name = "alertTriangle"
-            elif cancelled:
-                msg = f"重命名已取消：已成功重命名 {succeeded} 个，其余保持原样。"
-                tone = "info"; icon_name = "minusCircle"
-            else:
-                msg = f"已重命名 {succeeded} 个视频并刷新列表。已有同名 .srt 或带 -C/-UC 的视频会自动跳过。"
-                tone = "success"; icon_name = "checkCircle"
+        if isinstance(summary, RenameExecutionReport):
+            msg, tone, icon_name = self._rename_summary_message(summary)
             self._phase = "idle"
             facts = [f"{len(self.items)} 个视频", f"可重命名 {counts.get('renameable', 0)}", f"有字幕候选 {counts.get('candidates', 0)}", f"已选 {len(self._selected_items())} 项"]
             self._idle_status_data = None
             self._set_status("● 就绪", "idle", facts)
             self.show_toast(msg, tone, icon_name)
+            self._show_rename_report(summary)
         else:
             self._phase = "idle"
             renameable = counts.get("renameable", 0); conflicts = counts.get("conflict", 0)
@@ -1339,10 +1484,283 @@ class MainWindow(QMainWindow):
             self._idle_status_data = None
             self._set_status("● 就绪", "idle", facts)
             self.show_toast(msg, "success", "checkCircle")
-        self.pathbar.folder_edit.setText(str(self.current_folder) if self.current_folder else self.pathbar.folder_edit.text())
-        self.prefs.set("folder/last", self.pathbar.folder_edit.text().strip()); self._save_timer.start()
+        self.prefs.set("folder/last", self._persisted_folder_value()); self._save_timer.start()
         self._refresh_inspector(force=True)
         self._refresh_derived(force=True)
+
+    # ------------------------------------------------------- drag import
+    @staticmethod
+    def _local_paths_from_event(event) -> list[str]:
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            return []
+        paths: list[str] = []
+        for url in mime.urls():
+            if url.isLocalFile():
+                local = url.toLocalFile()
+                if local:
+                    paths.append(local)
+        return paths
+
+    def _show_import_busy_notice(self) -> None:
+        if self._drag_busy_notified:
+            return
+        self._drag_busy_notified = True
+        self.show_toast("当前任务正在执行，完成后可继续导入", "warning", "info")
+
+    def _cancel_drag_preview(self) -> None:
+        self._drag_active = False
+        self._drag_paths = []
+        self._drag_summary = None
+        self.drag_overlay.hide()
+
+    def _prepare_drag_preview(self, event) -> bool:
+        paths = self._local_paths_from_event(event)
+        if not paths:
+            return False
+        summary = summarize_drop_paths(paths)
+        if self.busy:
+            self._show_import_busy_notice()
+            return False
+        if self._closing or self.busy_settings:
+            return False
+        self._drag_paths = paths
+        self._drag_summary = summary
+        self._drag_active = True
+        append = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        if summary.acceptable > 0:
+            self.drag_overlay.show_payload(summary, append)
+        else:
+            # Unsupported-only drops are still accepted and counted by the
+            # worker, but an inviting "drop here" overlay would be misleading.
+            self.drag_overlay.hide()
+        return True
+
+    def dragEnterEvent(self, event) -> None:
+        self._cancel_drag_preview()
+        self._drag_busy_notified = False
+        if not self._prepare_drag_preview(event):
+            event.ignore()
+            return
+        # Explorer defaults to a Move action for local folders.  We only read
+        # paths: explicitly advertise Copy so accepted drops can never move or
+        # delete the source files.
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+
+    def dragMoveEvent(self, event) -> None:
+        if self.busy:
+            self._show_import_busy_notice()
+            self._cancel_drag_preview()
+            event.ignore()
+            return
+        if not self._drag_active:
+            if not self._prepare_drag_preview(event):
+                event.ignore()
+                return
+        append = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        self.drag_overlay.set_append_mode(append)
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+
+    def dragLeaveEvent(self, event) -> None:
+        self._cancel_drag_preview()
+        event.accept()
+
+    def dropEvent(self, event) -> None:
+        paths = self._local_paths_from_event(event)
+        append = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        self._cancel_drag_preview()
+        if not paths:
+            event.ignore()
+            return
+        if self.busy:
+            self._show_import_busy_notice()
+            event.ignore()
+            return
+        if self._closing or self.busy_settings:
+            event.ignore()
+            return
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+        self._begin_drag_import(paths, append)
+
+    def eventFilter(self, watched, event) -> bool:
+        """Catch local-file drags over every child so crossing controls never flickers.
+
+        Plain text/internal drags are left completely alone.  The overlay and
+        all of its labels are mouse-transparent and never take focus.
+        """
+
+        drag_types = (
+            QEvent.Type.DragEnter, QEvent.Type.DragMove,
+            QEvent.Type.DragLeave, QEvent.Type.Drop,
+        )
+        if event.type() in drag_types and isinstance(watched, QWidget):
+            try:
+                belongs = watched is self or (watched.window() is self and self.isAncestorOf(watched))
+            except RuntimeError:
+                return False
+            if belongs:
+                if event.type() == QEvent.Type.DragLeave:
+                    if watched is self:
+                        self.dragLeaveEvent(event)
+                    elif self._drag_active:
+                        # Qt may emit Leave/Enter pairs while crossing children.
+                        # Defer one event-loop tick so a following Move cancels it.
+                        self._drag_active = False
+                        QTimer.singleShot(0, self._hide_overlay_if_inactive)
+                    return True
+                mime = event.mimeData()
+                if mime is not None and mime.hasUrls():
+                    if any(url.isLocalFile() for url in mime.urls()):
+                        if event.type() == QEvent.Type.DragEnter:
+                            self.dragEnterEvent(event)
+                        elif event.type() == QEvent.Type.DragMove:
+                            self.dragMoveEvent(event)
+                        else:
+                            self.dropEvent(event)
+                        return True
+        return super().eventFilter(watched, event)
+
+    def _hide_overlay_if_inactive(self) -> None:
+        if not self._drag_active:
+            self.drag_overlay.hide()
+
+    def _begin_drag_import(self, paths: list[str], append: bool) -> bool:
+        if self.busy or self._closing:
+            if self.busy:
+                self._show_import_busy_notice()
+            return False
+        existing = list(self.items) if append else []
+        stop = threading.Event()
+        self._stop_event = stop
+        worker = ImportWorker(
+            paths=list(paths), recursive=self.pathbar.recursive_check.isChecked(),
+            append=append, existing_items=existing, stop_event=stop,
+        )
+        worker.finished.connect(self._on_import_finished)
+        self._active_worker = worker
+        self._set_busy(True, "import")
+        self._phase = "importing"
+        self._idle_status_data = None
+        action = "追加到当前列表" if append else "替换当前列表"
+        self._set_status("● 正在导入拖入的视频…", "active",
+                         [f"{len(paths)} 个顶层项目", "后台扫描中", action, "不会自动搜索或重命名"])
+        self._start_thread(worker.run, "subtitle-drag-import")
+        return True
+
+    def _on_import_finished(self, result, error: str, cancelled: bool) -> None:
+        was_stopped = bool(cancelled or (self._stop_event is not None and self._stop_event.is_set()))
+        self._set_busy(False)
+        if self._closing:
+            QTimer.singleShot(0, self.close)
+            return
+        if error:
+            self._phase = "failed"
+            self._idle_status_data = None
+            self._set_status("⚠ 导入失败：" + error, "error", ["当前列表保持不变", "", "", ""])
+            self.show_toast("导入失败：" + error, "error", "alertTriangle")
+            self._refresh_derived(force=True)
+            return
+        if was_stopped or result is None:
+            self._phase = "idle"
+            self._idle_status_data = None
+            counts = all_counts(self.items)
+            self._set_status("● 已取消导入，当前列表保持不变", "idle",
+                             [f"{len(self.items)} 个视频", f"可重命名 {counts.get('renameable', 0)}", "", ""])
+            self.show_toast("已取消导入，当前列表保持不变", "info", "minusCircle")
+            self._refresh_derived(force=True)
+            return
+        self._apply_import_result(result)
+
+    def _apply_import_result(self, result) -> None:
+        text, tone, icon_name = format_import_outcome(result)
+        append = result.mode == "append" and bool(self.items)
+        if result.added <= 0:
+            # No valid files (or all duplicates): leave both the visible list
+            # and the last valid source set exactly as they were.
+            self._phase = "idle"; self._idle_status_data = None
+            counts = all_counts(self.items)
+            self._set_status("● 就绪", "idle",
+                             [f"{len(self.items)} 个视频", f"可重命名 {counts.get('renameable', 0)}",
+                              f"有字幕候选 {counts.get('candidates', 0)}", f"已选 {len(self._selected_items())} 项"])
+            self.show_toast(text, tone, icon_name)
+            self._refresh_derived(force=True)
+            return
+
+        if append:
+            selected = self._selected_items()
+            top_index = self.table.indexAt(QPoint(0, 0))
+            top_item = None
+            if top_index.isValid():
+                mapped = self.proxy.mapToSource(top_index)
+                if mapped.isValid() and 0 <= mapped.row() < len(self.items):
+                    top_item = self.items[mapped.row()]
+            scroll_v = self.table.verticalScrollBar().value()
+            scroll_h = self.table.horizontalScrollBar().value()
+            self.items.extend(result.new_items)
+            self.model.append_items(result.new_items)
+            # Adding files can create new target-name conflicts with existing
+            # pending renames.  The worker computed that preview off-thread on
+            # copies; apply it here and leave search candidates/statuses alone.
+            if result.existing_normalization:
+                for item, state in zip(self.items[: len(result.existing_normalization)],
+                                       result.existing_normalization):
+                    item.normalized, item.normalize_status, item.can_rename = state
+                self.model.refresh_all()
+            self._import_sources = merge_import_sources(self._import_sources, result.sources)
+            self._display_import_sources()
+            self._restore_selection(selected)
+            QTimer.singleShot(0, lambda: self._restore_import_view(top_item, scroll_v, scroll_h))
+            # Existing search results/candidates/statuses stay on the same
+            # objects; no model reset and no search/scheduler is started.
+            self._phase = "idle"; self._idle_status_data = None
+            counts = all_counts(self.items)
+            self._set_status("● 就绪", "idle",
+                             [f"{len(self.items)} 个视频", f"可重命名 {counts.get('renameable', 0)}",
+                              f"有字幕候选 {counts.get('candidates', 0)}", f"已选 {len(self._selected_items())} 项"])
+            self.show_toast(text, tone, icon_name)
+            self._schedule_rows_update(); self._schedule_derived()
+            self._refresh_derived(force=True)
+            return
+
+        self.items = list(result.new_items)
+        self._import_sources = list(result.sources)
+        if len(self._import_sources) == 1 and self._import_sources[0].is_directory:
+            self.current_folder = self._import_sources[0].path
+        else:
+            self.current_folder = None
+        if self._import_sources:
+            self._display_import_sources()
+        self._chosen_candidates.clear()
+        self.model.set_items(self.items)
+        self._reset_last_stats_after_scan()
+        self._search_planned = False
+        self._show_idle_task()
+        self._refresh_cache_summary()
+        self._phase = "idle"; self._idle_status_data = None
+        counts = all_counts(self.items)
+        self._set_status("● 就绪", "idle",
+                         [f"{len(self.items)} 个视频", f"可重命名 {counts.get('renameable', 0)}",
+                          f"有字幕候选 {counts.get('candidates', 0)}", f"已选 {len(self._selected_items())} 项"])
+        self.show_toast(text, tone, icon_name)
+        QTimer.singleShot(0, self._select_first_visible_if_any)
+        self._schedule_rows_update(); self._schedule_derived()
+        self._refresh_derived(force=True)
+
+    def _restore_import_view(self, top_item, scroll_v: int, scroll_h: int) -> None:
+        """Keep the same top row when possible; otherwise restore scroll pixels."""
+
+        self.table.horizontalScrollBar().setValue(scroll_h)
+        if top_item is not None:
+            row = self.model.row_for_item(top_item)
+            if row >= 0:
+                proxy_index = self.proxy.mapFromSource(self.model.index(row, 0))
+                if proxy_index.isValid():
+                    self.table.scrollTo(proxy_index, QAbstractItemView.ScrollHint.PositionAtTop)
+                    return
+        self.table.verticalScrollBar().setValue(scroll_v)
 
     def _set_busy(self, busy: bool, operation: str = "") -> None:
         self.busy = bool(busy)
@@ -1356,6 +1774,11 @@ class MainWindow(QMainWindow):
         self._update_busy_controls()
         self._refresh_inspector(force=True)
         self._schedule_derived()
+
+    def _update_location_shortcuts(self) -> None:
+        enabled = hasattr(self, "table") and bool(self._selected_items())
+        for shortcut in getattr(self, "_locate_shortcuts", []):
+            shortcut.setEnabled(enabled)
 
     # ----------------------------------------------------------- search flow
     def _active_code(self) -> str:
@@ -1602,7 +2025,7 @@ class MainWindow(QMainWindow):
             self._set_status("● 正在取消下载：已开始的请求结束后停止后续项目…", "warning", ["", "", "", ""])
             try: self.toolbar.cancel_btn.setEnabled(False)
             except Exception: pass
-        elif self.operation in ("scan", "rename") and self._stop_event is not None:
+        elif self.operation in ("scan", "rename", "import") and self._stop_event is not None:
             self._stop_event.set()
             self._set_status("● 正在取消当前操作…", "warning", ["", "", "", ""])
 
@@ -1690,63 +2113,216 @@ class MainWindow(QMainWindow):
     def _rename_default(self) -> None:
         if self.busy: return
         selected = self._selected_items()
-        if any(i.can_rename for i in selected): self._on_rename_requested("selected")
+        # Any recognized row can enter the editor, including already-canonical,
+        # subtitle-backed and skipped rows.  Unrecognized rows remain read-only.
+        if selected: self._on_rename_requested("selected", force=True)
         elif self.filter_key != "all" or self.query.strip(): self._on_rename_requested("filtered")
         else: self._on_rename_requested("all")
 
-    def _on_rename_requested(self, scope: str) -> None:
+    def _on_rename_requested(self, scope: str, *, force: bool = False,
+                             initial_focus_key: str | None = None) -> None:
         if self.busy or self._closing: return
-        core._refresh_normalization(self.items)
-        for i in self.items:
-            if i.normalized is not None:
-                i.normalize_status = i.normalize_status or ""
-        self.model.refresh_all()
+        # Opening the editor is read-only: no normalization, main-table item,
+        # settings, cache or disk mutation happens until explicit confirmation.
         visible = self.proxy.visible_items()
         if scope == "selected":
             considered = self._selected_items(); label = "选中视频"
+            hidden_all = 0
         elif scope == "filtered":
             considered = visible; label = "当前筛选结果"
+            hidden_all = 0
         else:
             considered = list(self.items); label = "全部扫描结果"
-        targets = [i for i in considered if i.can_rename]
-        if not targets:
-            msg = "当前范围内没有可安全重命名的视频。请查看“处理状态”列中的冲突或需要手动处理提示。"
+            hidden_all = max(0, len(self.items) - len(visible))
+        if not considered:
+            msg = "当前范围内没有视频；请先选择、筛选或扫描视频。"
             self.show_toast(msg, "info", "info")
-            self._set_status("● " + msg, "idle", [f"范围：{label}", f"可重命名 0", "", ""])
+            self._set_status("● " + msg, "idle", [f"范围：{label}", "可编辑 0", "", ""])
             return
-        hidden_all = max(0, len(self.items) - len(visible))
-        dlg = RenameDialog(self.theme, targets, considered, label, self.filter_key != "all" or bool(self.query.strip()), hidden_all, self)
+        editable_count = sum(1 for i in considered if i.code)
+        if editable_count == 0 and not force:
+            msg = "当前范围内没有已识别番号、可进入版本编辑的视频；无可靠番号的行只读并保留原名。"
+            self.show_toast(msg, "info", "info")
+            self._set_status("● " + msg, "idle", [f"范围：{label}", "可编辑 0", "", ""])
+            return
+        known_keys = tuple(path_key(i.video) for i in self.items)
+        dlg = RenameDialog(
+            self.theme, considered, label,
+            hidden_count=hidden_all,
+            filter_active=self.filter_key != "all" or bool(self.query.strip()),
+            known_source_keys=known_keys,
+            initial_focus_key=initial_focus_key,
+            parent=self,
+        )
         self._rename_dialog = dlg
-        dlg.accepted.connect(lambda: self._start_rename(targets))
-        dlg.finished.connect(lambda _result: setattr(self, "_rename_dialog", None))
+        dlg.accepted.connect(lambda d=dlg: self._start_rename(d.frozen_plan))
+        dlg.finished.connect(lambda _result, d=dlg: self._rename_dialog_finished(d))
         dlg.open()
 
-    def _start_rename(self, targets: list[Item]) -> None:
+    def _rename_dialog_finished(self, dialog: RenameDialog) -> None:
+        if self._rename_dialog is dialog:
+            self._rename_dialog = None
+
+    def _start_rename(self, plan_or_items) -> None:
         if self.busy or self._closing: return
+        if isinstance(plan_or_items, FrozenRenamePlan):
+            frozen = plan_or_items
+        else:
+            # Compatibility path for the original internal [Item] callers.
+            # It still becomes a frozen plan and deliberately leaves SRT
+            # linkage off, matching the old video-only entry point contract.
+            frozen = freeze_legacy_items(list(plan_or_items or []), sync_subtitles=False)
+        if not frozen.tasks:
+            self.show_toast("没有可执行的重命名目标，未改动任何文件。", "info", "info")
+            return
+        items_by_key = {path_key(item.video): item for item in self.items}
+        self._rename_watch = [
+            (task.source_video, items_by_key.get(task.key)) for task in frozen.tasks
+        ]
+        item_refs = [item for _old, item in self._rename_watch if item is not None]
+        self._rename_plan = frozen
         stop = threading.Event(); self._stop_event = stop
-        worker = RenameWorker(targets, stop)
+        worker = RenameWorker(frozen, item_refs, stop)
         worker.itemsChanged.connect(self._on_items_changed)
         worker.progress.connect(self._on_rename_progress)
         worker.finished.connect(self._on_rename_finished)
         self._active_worker = worker
         self._set_busy(True, "rename")
         self._phase = "renaming"
-        self._set_status(f"● 正在重命名 1 / {len(targets)}…", "active", [f"仅处理可重命名项", f"共 {len(targets)} 个", "确认前未改动任何文件", ""])
+        self._set_status(
+            f"● 正在重命名 1 / {len(frozen.tasks)}…", "active",
+            ["按已确认计划执行", f"共 {len(frozen.tasks)} 个视频 · 同步 {frozen.sync_subtitles} 个字幕",
+             "取消只在组间生效", ""],
+        )
         self._start_thread(worker.run, "subtitle-studio-rename")
 
     def _on_rename_progress(self, index: int, total: int, name: str) -> None:
         if self._closing: return
-        self._set_status(f"● 正在重命名 {index} / {total}：{name}", "active", ["正在后台重命名", f"共 {total} 个", "不改动 .srt", ""])
+        sync_count = getattr(getattr(self, "_rename_plan", None), "sync_subtitles", 0)
+        self._set_status(
+            f"● 正在重命名 {index} / {total}：{name}", "active",
+            ["按已确认计划执行", f"共 {total} 个视频 · 同步 {sync_count} 个字幕", "取消只在组间生效", ""],
+        )
 
-    def _on_rename_finished(self, succeeded: int, failed: list, cancelled: bool, error: str) -> None:
+    def _on_rename_finished(self, report: RenameExecutionReport) -> None:
         self._active_worker = None
         self._set_busy(False)
-        self._pending_rename_summary = (succeeded, len(failed), cancelled, error)
-        self._pending_rename_notes = {path: note for path, note in failed}
+        # Map explicit file import sources from each verified outcome, not from
+        # an assumed old/new comparison: Windows case-only rename paths compare
+        # equal and a manual-review group may still point at its source.
+        old_by_key = {path_key(old): old for old, _item in self._rename_watch}
+        remap: dict[Path, Path] = {}
+        for outcome in report.outcomes:
+            old = old_by_key.get(outcome.key, outcome.source_video)
+            if outcome.video_state == "target":
+                remap[old] = outcome.target_video
+        self._rename_watch = []
+        self._rename_plan = None
+        if self._import_sources:
+            self._import_sources = remap_file_sources(self._import_sources, remap)
+            self._display_import_sources()
+        self._pending_rename_notes = {
+            str(outcome.source_video): "重命名失败：" + outcome.reason
+            for outcome in report.outcomes
+            if outcome.outcome in (OUTCOME_FAILED_RESTORED, OUTCOME_FAILED_UNCHANGED, OUTCOME_PAUSED)
+            and outcome.video_state != "target"
+        }
+        self._pending_rename_summary = report
         if self._closing:
             QTimer.singleShot(0, self.close); return
+        if report.manual_review > 0 or report.error:
+            # Unknown on-disk paths must not be overwritten by an automatic
+            # rescan that could drop an item or imply a state we did not verify.
+            self._apply_rename_report_in_place(report)
+            return
         self.scan(from_rename=True)
-        self._set_status("● 正在重新扫描重命名后的文件夹…", "active", [f"成功 {succeeded}", f"失败 {len(failed)}", "", ""])
+        self._set_status(
+            "● 正在重新扫描重命名后的来源…", "active",
+            [f"成功 {report.succeeded_videos} 个视频", f"失败 {report.failed} 个",
+             f"需人工检查 {report.manual_review} 个", ""],
+        )
+
+    def _rename_summary_message(self, report: RenameExecutionReport) -> tuple[str, str, str]:
+        succeeded = report.succeeded_videos
+        subtitles = report.succeeded_subtitles
+        conflicts = report.conflict_skipped
+        failed = report.failed
+        manual = report.manual_review
+        if report.error:
+            msg = (
+                f"重命名任务异常结束：{report.error}；成功 {succeeded} 个视频，同步字幕 {subtitles} 个；"
+                f"冲突跳过 {conflicts} 个，失败 {failed} 个，需人工检查 {manual} 个。"
+            )
+            return msg, "error", "alertTriangle"
+        base = (
+            f"成功 {succeeded} 个，失败 {failed} 个；同步字幕 {subtitles} 个，"
+            f"冲突跳过 {conflicts} 个，需人工检查 {manual} 个"
+        )
+        if manual:
+            msg = (
+                "重命名结束：" + base + "。存在状态不明的文件，已保留当前列表并停止自动重扫；"
+                "请查看结果明细后人工核对。"
+            )
+            return msg, "error", "alertTriangle"
+        if failed:
+            reason = f"（{report.first_reason}）" if report.first_reason else ""
+            extra = f"其余 {report.cancelled_not_run} 组因取消未执行。" if report.cancelled else ""
+            msg = "重命名结束：" + base + "。" + extra + reason
+            return msg, "warning", "alertTriangle"
+        if report.cancelled:
+            msg = (
+                f"重命名已取消：成功 {succeeded} 个，失败 {failed} 个；同步字幕 {subtitles} 个，"
+                f"冲突跳过 {conflicts} 个，需人工检查 {manual} 个；"
+                f"其余 {report.cancelled_not_run} 组未执行。"
+            )
+            return msg, "info", "minusCircle"
+        msg = (
+            f"已重命名 {succeeded} 个视频，同步字幕 {subtitles} 个；"
+            f"冲突跳过 {conflicts} 个，失败 0 个，需人工检查 0 个。"
+        )
+        return msg, "success", "checkCircle"
+
+    def _show_rename_report(self, report: RenameExecutionReport) -> None:
+        if self._closing or not report.has_problems:
+            return
+        if self._rename_report_dialog is not None:
+            try:
+                self._rename_report_dialog.close()
+            except RuntimeError:
+                pass
+        dlg = RenameReportDialog(self.theme, report, self)
+        self._rename_report_dialog = dlg
+        dlg.finished.connect(lambda _result, d=dlg: self._rename_report_finished(d))
+        dlg.show()
+        dlg.raise_()
+
+    def _rename_report_finished(self, dialog: RenameReportDialog) -> None:
+        if self._rename_report_dialog is dialog:
+            self._rename_report_dialog = None
+
+    def _apply_rename_report_in_place(self, report: RenameExecutionReport) -> None:
+        """Update rows from verified paths when auto-rescan would be unsafe."""
+
+        self._pending_rename_summary = None
+        self._pending_rename_notes.clear()
+        self._reset_last_stats_after_scan()
+        self._refresh_cache_summary()
+        self._show_idle_task()
+        self._schedule_rows_update(); self._schedule_derived()
+        self.model.refresh_all()
+        self._phase = "idle"
+        self._idle_status_data = None
+        counts = all_counts(self.items)
+        self._set_status(
+            "● 就绪", "idle",
+            [f"{len(self.items)} 个视频", f"可重命名 {counts.get('renameable', 0)}",
+             f"有字幕候选 {counts.get('candidates', 0)}", f"已选 {len(self._selected_items())} 项"],
+        )
+        msg, tone, icon_name = self._rename_summary_message(report)
+        self.show_toast(msg, tone, icon_name)
+        self._show_rename_report(report)
+        self._refresh_inspector(force=True)
+        self._refresh_derived(force=True)
 
     # ------------------------------------------------------ context/keyboard
     def _copy_text(self, text: str, label: str) -> None:
@@ -1760,12 +2336,39 @@ class MainWindow(QMainWindow):
         codes = [i.code or i.video.name for i in selected]
         self._copy_text("\n".join(codes), "选中项")
 
-    def _open_location_selected(self) -> None:
+    def _focused_selected_item(self) -> Item | None:
+        """Return the current focus row when it is selected, else a selected row."""
+
         selected = self._selected_items()
-        if not selected: return
-        target = subtitle_path(selected[0].video) if subtitle_path(selected[0].video).exists() else selected[0].video
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.parent)))
-        self.show_toast("已在资源管理器中打开所在位置", "info", "folderOpen")
+        if not selected:
+            return None
+        current = self.table.currentIndex()
+        if current.isValid():
+            mapped = self.proxy.mapToSource(current)
+            if mapped.isValid() and 0 <= mapped.row() < len(self.model.items):
+                item = self.model.items[mapped.row()]
+                if any(item is chosen for chosen in selected):
+                    return item
+        return selected[0]
+
+    def _open_location_selected(self) -> None:
+        item = self._focused_selected_item()
+        if item is None:
+            return
+        worker = RevealLocationWorker(item.video)
+        worker.finished.connect(self._on_location_finished)
+        self._location_workers.add(worker)
+        threading.Thread(
+            target=worker.run, name="subtitle-reveal-location", daemon=True
+        ).start()
+
+    def _on_location_finished(self, result) -> None:
+        worker = self.sender()
+        if worker is not None:
+            self._location_workers.discard(worker)
+        if self._closing or result is None:
+            return
+        self.show_toast(result.message, result.tone, result.icon)
 
     def _show_context_menu(self, point):
         idx = self.table.indexAt(point)
@@ -1781,11 +2384,33 @@ class MainWindow(QMainWindow):
         def add(text, ico, callback, enabled=True):
             act = QAction(icon(ico, t["text2"] if enabled else t["disabled_text"], 15), text, menu)
             act.setEnabled(enabled); act.triggered.connect(callback); menu.addAction(act)
+            return act
         add("复制番号", "copy", lambda: self._copy_text(item.code or item.video.name, "番号"), bool(item.code))
         add("复制文件名", "copy", lambda: self._copy_text(item.video.name, "文件名"))
         add("复制规范文件名", "copy", lambda: self._copy_text(item.normalized.name if item.normalized else "未识别", "规范文件名"), bool(item.normalized))
         add("复制完整路径", "clipboard", lambda: self._copy_text(str(item.video), "完整路径"))
-        add("打开文件所在位置", "folderOpen", lambda: (QDesktopServices.openUrl(QUrl.fromLocalFile(str(item.video.parent))), self.show_toast("已在资源管理器中打开所在位置", "info", "folderOpen")))
+        if item in self._selected_items():
+            # Right-clicking a row inside a multi-selection makes that row the
+            # focus target without discarding the other selected rows.
+            source_row = self.model.row_for_item(item)
+            proxy_index = self.proxy.mapFromSource(self.model.index(source_row, 0))
+            if proxy_index.isValid():
+                self.table.selectionModel().setCurrentIndex(
+                    proxy_index, QItemSelectionModel.SelectionFlag.NoUpdate
+                )
+        locate_action = add(
+            "打开文件所在位置", "folderOpen", self._open_location_selected,
+            bool(self._selected_items()),
+        )
+        locate_action.setShortcuts([QKeySequence("Ctrl+Enter"), QKeySequence("Ctrl+Return")])
+        locate_action.setShortcutVisibleInContextMenu(True)
+        add(
+            "修改版本…", "pencil",
+            lambda: self._on_rename_requested(
+                "selected", force=True, initial_focus_key=path_key(item.video)
+            ),
+            not self.busy,
+        )
         menu.addSeparator()
         add("搜索选中视频", "search", self._search_current_plain, not self.busy and bool(self._selected_items()))
         add("强制重新搜索", "refresh", self._force_current_single, not self.busy and bool(item.code))
@@ -1820,11 +2445,11 @@ class MainWindow(QMainWindow):
         single = selected[0] if len(selected) == 1 else None
         hidden = "（含未显示）" if filter_active else ""
         cmds = [
-            Command("choose-folder", "操作", "选择文件夹", "切换视频所在目录（Ctrl+O）", "folderOpen", self.choose_folder, not busy),
-            Command("scan", "操作", "重新扫描", "重新读取当前目录并刷新规范名预览（F5）", "refresh", self.scan, not busy),
-            Command("rename-selected", "操作", f"重命名选中视频（{ac.renameable_selected}）", "预览新文件名，确认后才执行", "pencil", lambda: self._on_rename_requested("selected"), not busy and ac.renameable_selected > 0),
-            Command("rename-filtered", "操作", f"重命名当前筛选结果（{ac.renameable_filtered}）", "只处理当前视图内可重命名的视频", "pencil", lambda: self._on_rename_requested("filtered"), not busy and ac.renameable_filtered > 0),
-            Command("rename-all", "操作", f"重命名全部可处理视频（{ac.renameable_all}）", "含当前未显示的记录" if filter_active else "所有状态为可重命名的视频", "pencil", lambda: self._on_rename_requested("all"), not busy and ac.renameable_all > 0),
+            Command("choose-folder", "操作", "选择文件夹", "切换视频所在目录，也可把视频或文件夹直接拖入窗口（Ctrl+O）", "folderOpen", self.choose_folder, not busy),
+            Command("scan", "操作", "重新扫描", "重新读取当前导入来源并刷新规范名预览（F5）", "refresh", self.scan, not busy),
+            Command("rename-selected", "操作", f"重命名选中视频（{ac.editable_selected}）", "打开批量重命名编辑器，可改版本并联动同名 SRT，确认后才执行", "pencil", lambda: self._on_rename_requested("selected"), not busy and ac.editable_selected > 0),
+            Command("rename-filtered", "操作", f"重命名当前筛选结果（{ac.editable_filtered}）", "当前视图内已识别番号的视频；已规范、已有字幕行也可进入编辑", "pencil", lambda: self._on_rename_requested("filtered"), not busy and ac.editable_filtered > 0),
+            Command("rename-all", "操作", f"重命名全部可处理视频（{ac.editable_all}）", "含当前未显示的记录" if filter_active else "所有已识别番号的视频，包括已规范与已跳过", "pencil", lambda: self._on_rename_requested("all"), not busy and ac.editable_all > 0),
             Command("search-filtered", "操作", f"搜索当前筛选结果（{ac.searchable_filtered}）", "普通搜索，遵守有效缓存与本地跳过", "search", lambda: self._start_search("filtered"), not busy and ac.searchable_filtered > 0),
             Command("search-selected", "操作", f"搜索选中视频（{ac.searchable_selected}）", "普通搜索选中的已识别视频", "search", lambda: self._start_search("selected_plain"), not busy and ac.searchable_selected > 0),
             Command("search-all", "操作", f"批量搜索全部（{ac.searchable_all}）", "全部已扫描结果" + hidden, "search", lambda: self._start_search("all"), not busy and ac.searchable_all > 0),
@@ -1899,4 +2524,7 @@ class MainWindow(QMainWindow):
             self._session_closed = True
             try: self.session.close()
             except Exception: pass
+        self._cancel_drag_preview()
+        try: self.app.removeEventFilter(self)
+        except Exception: pass
         event.accept()
