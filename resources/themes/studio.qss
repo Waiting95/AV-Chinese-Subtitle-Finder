@@ -216,6 +216,20 @@ QListWidget#renameList::item:selected { background: @bg_selected; color: @text; 
 QTableWidget#renameTable { background: @bg_input; border: 1px solid @border; border-radius: 6px; gridline-color: @border_soft; color: @text; selection-background-color: @bg_selected; selection-color: @text; outline: 0; }
 QHeaderView#renameHeader::section { background: @bg_raised; color: @text2; border: 0; border-bottom: 1px solid @border; padding: 6px 8px; font-size: @font_small; font-weight: 600; }
 QScrollBar:vertical#renameScroll { width: 10px; }
+QTableView#renameEditorTable { background: @bg_input; border: 1px solid @border; border-radius: 6px; gridline-color: @border_soft; color: @text; selection-background-color: @bg_selected; selection-color: @text; outline: 0; }
+QTableView#renameEditorTable::item { border: 0; border-bottom: 1px solid @border_soft; padding: 0 8px; }
+QTableView#renameEditorTable::item:selected { background: @bg_selected; color: @text; }
+QHeaderView#renameEditorHeader { background: @bg_raised; border: 0; }
+QHeaderView#renameEditorHeader::section { background: @bg_raised; color: @text2; border: 0; border-bottom: 1px solid @border; padding: 7px 8px; font-size: @font_small; font-weight: 600; }
+QHeaderView#renameEditorHeader::section:hover { color: @text; background: @bg_hover; }
+QFrame#renameWarningBanner { background: @warning_soft; border: 1px solid @warning_border; border-radius: 6px; }
+QLabel#renameWarningText { color: @text; font-size: @font_small; }
+QLabel#renameComputing { color: @accent_text; font-size: @font_small; }
+QLabel#renameFeedback { color: @text2; font-size: @font_small; }
+QPlainTextEdit#renameReportText { background: @bg_input; color: @text; border: 1px solid @border; border-radius: 6px; padding: 9px; font-family: @font_data; font-size: @font_small; selection-background-color: @bg_selected; selection-color: @text; }
+QComboBox#renameStatusFilter, QComboBox#renameBatchVersion { min-height: @input_height; }
+QLineEdit#renameSearch { min-height: @input_height; }
+QCheckBox#renameSyncCheck { color: @text; font-weight: 500; }
 
 QDialog#commandPalette { background: transparent; }
 QFrame#paletteCard { background: @bg_panel; border: 1px solid @border_strong; border-radius: 12px; }
@@ -246,8 +260,14 @@ QLabel#footerHint { color: @text3; font-size: @font_micro; }
 QWidget#emptyHint { background: @bg_panel; }
 QLabel#emptyTitle { color: @text; font-size: @font_h2; font-weight: 600; }
 QLabel#emptyBody { color: @text2; font-size: @font_small; }
+QLabel#emptySupport { color: @text3; font-size: @font_micro; }
 QFrame#inlineError { background: @error_soft; border: 1px solid @error_border; border-radius: 6px; }
 QFrame#warningBanner { background: @warning_soft; border: 1px solid @warning_border; border-radius: 6px; }
 QFrame#infoBanner { background: @info_soft; border: 1px solid @info_border; border-radius: 6px; }
+QLabel#dropIconWell { background: @accent_soft; border: 1px solid @accent_border; border-radius: 22px; }
+QLabel#dropTitle { color: @text; font-size: 24px; font-weight: 600; }
+QLabel#dropCounts { color: @accent_text; font-size: 15px; font-weight: 600; }
+QLabel#dropAction { color: @text; font-size: 14px; font-weight: 600; }
+QLabel#dropHint { color: @text2; font-size: 13px; }
 QProgressBar { background: @muted_soft; border: 0; border-radius: 3px; height: 5px; text-align: center; color: transparent; }
 QProgressBar::chunk { background: @accent; border-radius: 3px; }
